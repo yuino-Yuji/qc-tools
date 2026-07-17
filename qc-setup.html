@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>qc-tools 初期設定</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif; font-size: 14px; background: #f5f6f8; color: #1a1a2e; line-height: 1.6; }
+  .container { max-width: 860px; margin: 0 auto; padding: 24px 16px 80px; }
+  h1 { font-size: 20px; font-weight: 700; color: #1a1a2e; }
+  .project-path { font-size: 12px; color: #666; margin-block-start: 4px; word-break: break-all; }
+  .card { background: #fff; border-radius: 10px; padding: 20px; margin-block-start: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .card-title { font-size: 13px; font-weight: 700; color: #555; text-transform: uppercase; letter-spacing: .05em; margin-block-end: 12px; }
+
+  /* Presets */
+  .preset-grid { display: flex; gap: 8px; flex-wrap: wrap; }
+  .preset-btn { padding: 7px 16px; border-radius: 20px; border: 2px solid #dde1e8; background: #fff; font-size: 13px; font-weight: 600; cursor: pointer; transition: all .15s; color: #444; }
+  .preset-btn:hover { border-color: #4a7cf6; color: #4a7cf6; }
+  .preset-btn.active { border-color: #4a7cf6; background: #4a7cf6; color: #fff; }
+
+  /* Site config */
+  .config-row { display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
+  .radio-group { display: flex; gap: 12px; }
+  .radio-group label, .checkbox-label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 14px; }
+  .radio-group input, .checkbox-label input { accent-color: #4a7cf6; width: 16px; height: 16px; cursor: pointer; }
+  .notes-input { inline-size: 100%; padding: 8px 12px; border: 1px solid #dde1e8; border-radius: 6px; font-size: 13px; font-family: inherit; resize: vertical; margin-block-start: 8px; }
+  .notes-input:focus { outline: none; border-color: #4a7cf6; }
+  .text-input { inline-size: 100%; padding: 8px 12px; border: 1px solid #dde1e8; border-radius: 6px; font-size: 13px; font-family: monospace; }
+  .text-input:focus { outline: none; border-color: #4a7cf6; }
+  .input-hint { font-size: 12px; color: #999; margin-block-start: 6px; }
+
+  /* Category */
+  .category { margin-block-start: 12px; }
+  .category-header { display: flex; align-items: center; gap: 8px; padding: 10px 16px; background: #f0f3f8; border-radius: 8px; cursor: pointer; user-select: none; }
+  .category-header:hover { background: #e6ebf5; }
+  .category-label { font-weight: 700; font-size: 13px; flex: 1; }
+  .category-count { font-size: 12px; color: #888; }
+  .category-toggle { font-size: 12px; color: #888; transition: transform .2s; }
+  .category-toggle.open { transform: rotate(180deg); }
+  .items-list { padding: 4px 0; }
+  .item-row { display: flex; align-items: flex-start; gap: 10px; padding: 8px 16px; border-radius: 6px; transition: background .1s; }
+  .item-row:hover { background: #f8f9fc; }
+  .item-row.wp-only { opacity: 1; }
+  .item-row.wp-only.static-mode { opacity: .35; pointer-events: none; }
+  .item-row.blog-only { opacity: 1; }
+  .item-row.blog-only.blog-off { opacity: .35; pointer-events: none; }
+  .item-checkbox { margin-block-start: 2px; accent-color: #4a7cf6; width: 15px; height: 15px; cursor: pointer; flex-shrink: 0; }
+  .item-id { font-size: 12px; font-weight: 700; color: #888; min-inline-size: 28px; }
+  .item-label { font-size: 13px; flex: 1; }
+  .item-badge { font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #f0f3f8; color: #666; flex-shrink: 0; }
+  .item-badge.wp { background: #e8f0fe; color: #3b6fd4; }
+  .item-badge.blog { background: #fef3e8; color: #c87a20; }
+
+  /* Save */
+  .save-bar { position: fixed; inset-block-end: 0; inset-inline-start: 0; inset-inline-end: 0; background: #fff; border-block-start: 1px solid #eee; padding: 12px 24px; display: flex; justify-content: flex-end; align-items: center; gap: 12px; box-shadow: 0 -2px 8px rgba(0,0,0,.06); }
+  .skip-count { font-size: 13px; color: #888; }
+  .save-btn { padding: 10px 28px; background: #4a7cf6; color: #fff; border: none; border-radius: 8px; font-size: 14px; font-weight: 700; cursor: pointer; transition: background .15s; }
+  .save-btn:hover { background: #3a6ce6; }
+  .save-btn:disabled { background: #b0bec5; cursor: default; }
+  .success-msg { display: none; color: #2e7d32; font-weight: 700; font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div style="display:flex;align-items:center;gap:12px;margin-block-end:4px;">
+    <svg width="28" height="28" viewBox="0 0 28 28" fill="none"><rect width="28" height="28" rx="7" fill="#4a7cf6"/><path d="M8 14l4 4 8-8" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <h1>qc-tools 初期設定</h1>
+  </div>
+  <p class="project-path" id="project-path">プロジェクト: 読み込み中...</p>
+
+  <!-- ツール設定 -->
+  <div class="card">
+    <div class="card-title">ツール設定 <span style="font-weight:400;color:#aaa;font-size:11px;">この端末全体に適用されます</span></div>
+    <div>
+      <div style="font-size:12px;color:#888;margin-block-end:4px;">PageSpeed API キー（任意）</div>
+      <input type="text" class="text-input" id="pagespeed-api-key" placeholder="AIzaSy...">
+      <p class="input-hint">未設定でも動作しますが、quota 超過時に F1 が取得できなくなります。<a href="https://console.cloud.google.com/" target="_blank" style="color:#4a7cf6;">Google Cloud Console</a> で発行できます。</p>
+    </div>
+  </div>
+
+  <!-- プリセット -->
+  <div class="card">
+    <div class="card-title">プリセット</div>
+    <div class="preset-grid">
+      <button class="preset-btn" onclick="applyPreset('lp')" id="preset-lp">LP</button>
+      <button class="preset-btn" onclick="applyPreset('corporate')" id="preset-corporate">コーポレート（WP）</button>
+      <button class="preset-btn" onclick="applyPreset('corporate-blog')" id="preset-corporate-blog">コーポレート（WP + ブログ）</button>
+      <button class="preset-btn" onclick="applyPreset('static')" id="preset-static">スタティック</button>
+    </div>
+  </div>
+
+  <!-- サイト設定 -->
+  <div class="card">
+    <div class="card-title">サイト設定</div>
+    <div class="config-row">
+      <div>
+        <div style="font-size:12px;color:#888;margin-block-end:6px;">CMS</div>
+        <div class="radio-group">
+          <label><input type="radio" name="cms" value="wp" checked onchange="onCmsChange()"> WordPress</label>
+          <label><input type="radio" name="cms" value="static" onchange="onCmsChange()"> スタティック</label>
+        </div>
+      </div>
+      <div>
+        <div style="font-size:12px;color:#888;margin-block-end:6px;">ブログ機能</div>
+        <label class="checkbox-label"><input type="checkbox" id="has-blog" onchange="onBlogChange()"> ブログ機能あり（I1〜I3 を有効化）</label>
+      </div>
+    </div>
+    <div style="margin-block-start:14px;">
+      <div style="font-size:12px;color:#888;margin-block-end:4px;">メモ（スキップした理由など）</div>
+      <textarea class="notes-input" id="notes" rows="2" placeholder="例：ハンバーガーメニューなし・お問い合わせフォームなし"></textarea>
+    </div>
+  </div>
+
+  <!-- チェック項目 -->
+  <div class="card" style="padding-block-end:8px;">
+    <div class="card-title" style="padding-inline:0;">チェック項目 <span style="font-weight:400;color:#aaa;font-size:11px;">チェックを外した項目は「スキップ」として記録されます</span></div>
+    <div id="items-container"></div>
+  </div>
+</div>
+
+<div class="save-bar">
+  <span class="skip-count" id="skip-count"></span>
+  <span class="success-msg" id="success-msg">✅ 設定を保存しました。このタブは閉じてください。</span>
+  <button class="save-btn" id="save-btn" onclick="saveConfig()">設定を保存して閉じる</button>
+</div>
+
+<script>
+const CATEGORIES = [
+  {
+    id: 'A', label: 'A. デザイン・コンテンツ品質',
+    items: [
+      { id: 'A1',  label: '誤字脱字がないか' },
+      { id: 'A2',  label: '表記ゆれがないか' },
+      { id: 'A3',  label: 'コードにスペルミスがないか' },
+      { id: 'A4',  label: 'ダミーテキスト・ダミー画像が残っていないか' },
+      { id: 'A5',  label: 'デザインカンプ通りの見た目か' },
+      { id: 'A6',  label: '色・フォントはカンプ通りか' },
+      { id: 'A7',  label: '画像はカンプ通りか' },
+      { id: 'A8',  label: 'デザイン・文章のトーンが統一されているか' },
+      { id: 'A9',  label: '本文フォントサイズ16px以上・行間1.5倍以上か' },
+      { id: 'A10', label: '必須ページが存在するか（会社情報・プライバシーポリシー等）' },
+      { id: 'A11', label: 'ナビゲーション構造が適切か（項目数・名称・パンくず等）' },
+      { id: 'A12', label: 'CTAが全ページ・ファーストビューに適切に配置されているか' },
+    ]
+  },
+  {
+    id: 'B', label: 'B. コーディング・フロントエンド品質',
+    items: [
+      { id: 'B1',  label: 'HTML/CSSの文法は正しいか' },
+      { id: 'B2',  label: 'alt属性の書き忘れがないか' },
+      { id: 'B3',  label: 'head内にtitle/meta/viewport/faviconが設定されているか' },
+      { id: 'B4',  label: 'HTML構造・セマンティクスは正しいか' },
+      { id: 'B5',  label: 'レスポンシブで表示崩れがないか（SP/タブ/PC）' },
+      { id: 'B6',  label: '水平スクロールが発生していないか' },
+      { id: 'B7',  label: 'スマホUIが適切か（ハンバーガー・タップサイズ等）' },
+      { id: 'B8',  label: '文字量・画像変化でレイアウトが崩れないか' },
+      { id: 'B9',  label: 'アニメーションの挙動は正しいか' },
+      { id: 'B10', label: '各種ブラウザで表示崩れがないか（Chrome/Firefox/Safari/Edge）' },
+      { id: 'B11', label: 'コンソール・ネットワークエラーが起きていないか' },
+    ]
+  },
+  {
+    id: 'C', label: 'C. 機能・動作確認',
+    items: [
+      { id: 'C1',  label: '表示されていない画像がないか' },
+      { id: 'C2',  label: 'リンク切れがないか（内部・外部）' },
+      { id: 'C3',  label: '電話番号・メールリンクが正しく動作するか' },
+      { id: 'C4',  label: 'フォームが正しく動作するか（送信・自動返信・管理者通知）' },
+      { id: 'C5',  label: 'フォームのバリデーションが機能するか' },
+      { id: 'C6',  label: 'フォームの宛先が本番用になっているか' },
+      { id: 'C7',  label: '全ページが意図通り表示されるか（固定・アーカイブ等）' },
+      { id: 'C8',  label: '404ページが独自デザインで表示されるか' },
+      { id: 'C9',  label: '処理に時間がかかる動作はないか' },
+      { id: 'C10', label: 'コメント機能の確認（不要な場合は停止済みか）', cms: 'wp' },
+    ]
+  },
+  {
+    id: 'D', label: 'D. SEO・メタ情報',
+    items: [
+      { id: 'D1', label: 'OGPが設定されているか（SNSシェア時のタイトル・画像）' },
+      { id: 'D2', label: 'URL正規化の重複コンテンツ対策（301/canonical）' },
+      { id: 'D3', label: 'sitemap.xmlが設置されているか' },
+      { id: 'D4', label: 'robots.txtが適切に設置されているか' },
+      { id: 'D5', label: 'no-indexが意図せず設定されていないか' },
+      { id: 'D6', label: '構造化マークアップ（JSON-LD等）が記述されているか' },
+    ]
+  },
+  {
+    id: 'E', label: 'E. セキュリティ',
+    items: [
+      { id: 'E1', label: '常時HTTPS化・混在エラーがないか' },
+      { id: 'E2', label: 'セキュリティヘッダーが設定されているか' },
+      { id: 'E3', label: 'ログイン画面が保護されているか（URL変更・試行制限・2FA）', cms: 'wp' },
+      { id: 'E4', label: 'ログインにCAPTCHA等の画像認証が導入されているか', cms: 'wp' },
+      { id: 'E5', label: '管理者ユーザー名・パスワードが強固か（admin禁止等）', cms: 'wp' },
+      { id: 'E6', label: '不要なアカウント（テスト・制作者）が削除されているか', cms: 'wp' },
+      { id: 'E7', label: 'ユーザー権限が適切に設定されているか（全員管理者にしない）', cms: 'wp' },
+      { id: 'E8', label: 'クライアントの管理者アカウントでログイン可能か確認', cms: 'wp' },
+    ]
+  },
+  {
+    id: 'F', label: 'F. パフォーマンス',
+    items: [
+      { id: 'F1', label: 'PageSpeedスコアが合格水準か' },
+      { id: 'F2', label: '画像・動画が最適化されているか（WebP・圧縮）' },
+      { id: 'F3', label: 'レスポンスタイムが3秒未満か' },
+      { id: 'F4', label: 'キャッシュ・Minifyが設定されているか', cms: 'wp' },
+      { id: 'F5', label: 'データベースが最適化されているか', cms: 'wp' },
+    ]
+  },
+  {
+    id: 'G', label: 'G. WordPress管理・設定',
+    items: [
+      { id: 'G1', label: 'サイトタイトル・キャッチフレーズが設定されているか', cms: 'wp' },
+      { id: 'G2', label: 'パーマリンク構造が適切か', cms: 'wp' },
+      { id: 'G3', label: '管理者メールアドレスが本番用になっているか', cms: 'wp' },
+      { id: 'G4', label: 'テーマ・プラグインが整理・最新化されているか', cms: 'wp' },
+      { id: 'G5', label: '管理画面に警告・エラーがないか（PHPバージョン等）', cms: 'wp' },
+      { id: 'G6', label: 'エディター設定が適切か・フロントCSSが適用されているか', cms: 'wp' },
+    ]
+  },
+  {
+    id: 'H', label: 'H. 解析・計測',
+    items: [
+      { id: 'H1', label: 'Google Analytics（GA4）が設置・設定されているか' },
+      { id: 'H2', label: 'GTM・計測タグが正しく設置されているか' },
+      { id: 'H3', label: 'Google Search Consoleに登録・サイトマップ送信済みか' },
+    ]
+  },
+  {
+    id: 'I', label: 'I. コンテンツ運用（ブログ）',
+    items: [
+      { id: 'I1', label: '記事に投稿日・更新日・著者情報が表示されているか', blog: true },
+      { id: 'I2', label: 'カテゴリページ・関連記事リンクが設置されているか', blog: true },
+      { id: 'I3', label: 'ソーシャルシェアボタン・目次が設置されているか', blog: true },
+    ]
+  },
+  {
+    id: 'J', label: 'J. 引き渡し・運用準備',
+    items: [
+      { id: 'J1', label: 'バックアップが適切に設定されているか', cms: 'wp' },
+      { id: 'J2', label: '制作者側のサーバー情報・アカウントが整理されているか' },
+    ]
+  }
+];
+
+const PRESETS = {
+  'lp': {
+    label: 'LP',
+    cms: 'wp',
+    blog: false,
+    skip: ['I1', 'I2', 'I3']
+  },
+  'corporate': {
+    label: 'コーポレート（WP）',
+    cms: 'wp',
+    blog: false,
+    skip: ['I1', 'I2', 'I3']
+  },
+  'corporate-blog': {
+    label: 'コーポレート（WP + ブログ）',
+    cms: 'wp',
+    blog: true,
+    skip: []
+  },
+  'static': {
+    label: 'スタティック',
+    cms: 'static',
+    blog: false,
+    skip: ['I1', 'I2', 'I3']
+  }
+};
+
+let activePreset = null;
+
+function renderItems() {
+  const container = document.getElementById('items-container');
+  container.innerHTML = '';
+  CATEGORIES.forEach(cat => {
+    const section = document.createElement('div');
+    section.className = 'category';
+    section.innerHTML = `
+      <div class="category-header" onclick="toggleCategory('${cat.id}')">
+        <span class="category-label">${cat.label}</span>
+        <span class="category-count" id="count-${cat.id}"></span>
+        <span class="category-toggle open" id="toggle-${cat.id}">▼</span>
+      </div>
+      <div class="items-list" id="list-${cat.id}">
+        ${cat.items.map(item => `
+          <div class="item-row ${item.cms === 'wp' ? 'wp-only' : ''} ${item.blog ? 'blog-only' : ''}" id="row-${item.id}">
+            <input type="checkbox" class="item-checkbox" id="chk-${item.id}" checked onchange="onItemChange()">
+            <span class="item-id">${item.id}</span>
+            <span class="item-label">${item.label}</span>
+            ${item.cms === 'wp' ? '<span class="item-badge wp">WP</span>' : ''}
+            ${item.blog ? '<span class="item-badge blog">ブログ</span>' : ''}
+          </div>
+        `).join('')}
+      </div>
+    `;
+    container.appendChild(section);
+  });
+  updateCounts();
+}
+
+function toggleCategory(id) {
+  const list = document.getElementById(`list-${id}`);
+  const toggle = document.getElementById(`toggle-${id}`);
+  const isOpen = list.style.display !== 'none';
+  list.style.display = isOpen ? 'none' : '';
+  toggle.classList.toggle('open', !isOpen);
+}
+
+function applyPreset(name) {
+  const p = PRESETS[name];
+  if (!p) return;
+  activePreset = name;
+  document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById(`preset-${name}`).classList.add('active');
+  document.querySelector(`input[name="cms"][value="${p.cms}"]`).checked = true;
+  document.getElementById('has-blog').checked = p.blog;
+  CATEGORIES.forEach(cat => cat.items.forEach(item => {
+    const chk = document.getElementById(`chk-${item.id}`);
+    if (chk) chk.checked = !p.skip.includes(item.id);
+  }));
+  onCmsChange();
+  onBlogChange();
+  onItemChange();
+}
+
+function onCmsChange() {
+  const isStatic = document.querySelector('input[name="cms"]:checked').value === 'static';
+  document.querySelectorAll('.wp-only').forEach(el => el.classList.toggle('static-mode', isStatic));
+  updateCounts();
+}
+
+function onBlogChange() {
+  const hasBlog = document.getElementById('has-blog').checked;
+  document.querySelectorAll('.blog-only').forEach(el => el.classList.toggle('blog-off', !hasBlog));
+  if (!hasBlog) {
+    ['I1', 'I2', 'I3'].forEach(id => {
+      const chk = document.getElementById(`chk-${id}`);
+      if (chk) chk.checked = false;
+    });
+  }
+  updateCounts();
+}
+
+function onItemChange() {
+  activePreset = null;
+  document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
+  updateCounts();
+}
+
+function updateCounts() {
+  let totalSkip = 0;
+  CATEGORIES.forEach(cat => {
+    let skip = 0;
+    cat.items.forEach(item => {
+      const chk = document.getElementById(`chk-${item.id}`);
+      if (chk && !chk.checked) skip++;
+    });
+    const countEl = document.getElementById(`count-${cat.id}`);
+    if (countEl) {
+      countEl.textContent = skip > 0 ? `${skip}件スキップ` : '';
+      countEl.style.color = skip > 0 ? '#e67e22' : '#aaa';
+    }
+    totalSkip += skip;
+  });
+  const sc = document.getElementById('skip-count');
+  if (sc) sc.textContent = totalSkip > 0 ? `${totalSkip}件スキップ` : '全項目チェック';
+}
+
+function getSkipList() {
+  const skip = [];
+  CATEGORIES.forEach(cat => cat.items.forEach(item => {
+    const chk = document.getElementById(`chk-${item.id}`);
+    if (chk && !chk.checked) skip.push(item.id);
+  }));
+  return skip;
+}
+
+async function saveConfig() {
+  const btn = document.getElementById('save-btn');
+  btn.disabled = true;
+  btn.textContent = '保存中...';
+  const config = {
+    pagespeed_api_key: document.getElementById('pagespeed-api-key').value.trim(),
+    preset: activePreset || 'custom',
+    cms: document.querySelector('input[name="cms"]:checked').value,
+    blog: document.getElementById('has-blog').checked,
+    skip: getSkipList(),
+    notes: document.getElementById('notes').value.trim()
+  };
+  try {
+    const res = await fetch('/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config)
+    });
+    const data = await res.json();
+    if (data.ok) {
+      btn.style.display = 'none';
+      document.getElementById('success-msg').style.display = 'block';
+      document.getElementById('skip-count').textContent = '';
+    } else {
+      throw new Error('保存失敗');
+    }
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = '設定を保存して閉じる';
+    alert('保存に失敗しました: ' + e.message);
+  }
+}
+
+async function init() {
+  renderItems();
+  try {
+    const res = await fetch('/info');
+    const data = await res.json();
+    document.getElementById('project-path').textContent = 'プロジェクト: ' + data.project;
+    if (data.pagespeed_api_key) {
+      document.getElementById('pagespeed-api-key').value = data.pagespeed_api_key;
+    }
+  } catch (e) {
+    document.getElementById('project-path').textContent = 'プロジェクト: 不明';
+  }
+  applyPreset('lp');
+}
+
+init();
+</script>
+</body>
+</html>
