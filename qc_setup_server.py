@@ -133,8 +133,20 @@ class Handler(BaseHTTPRequestHandler):
                     has_key = bool(json.loads(GLOBAL_CONFIG.read_text()).get('pagespeed_api_key', ''))
                 except Exception:
                     pass
+            # 既存の .qc-config.json があれば内容も返し、画面に復元させる。
+            # 返さないと再度開くたび既定プリセットから選び直しになり、
+            # 「前回の設定を土台に1項目だけ変える」ができない。
+            current = None
+            try:
+                p = Path(_project_dir) / '.qc-config.json'
+                if p.exists():
+                    raw = json.loads(p.read_text())
+                    # 表示に必要なキーだけ渡す（APIキーは project 側には保存していない）
+                    current = {k: raw.get(k) for k in ('preset', 'cms', 'blog', 'skip', 'notes') if k in raw}
+            except Exception:
+                current = None
             # APIキーの値そのものはブラウザへ返さない（露出防止）。有無だけ返す。
-            return self._json(200, {'project': _project_dir, 'has_pagespeed_api_key': has_key})
+            return self._json(200, {'project': _project_dir, 'has_pagespeed_api_key': has_key, 'current': current})
         # それ以外は設定 HTML を返す（静的資産・トークン不要）
         try:
             content = SETUP_HTML.read_bytes()

@@ -88,7 +88,23 @@ build http://localhost:8888/ をチェックして
 - **個別スキップ**：不要な項目を個別にOFF
 - 設定は `.qc-config.json` として Claude Code を開いたディレクトリに保存されます
 
-設定後は次回以降も同じ設定が引き継がれます。再設定したい場合は `.qc-config.json` を削除して再度チェックを実行してください。
+設定後は次回以降も同じ設定が引き継がれます。
+
+### 設定画面を開き直す
+
+設定を変えたいときは、対象ディレクトリを引数にして設定サーバーを直接起動します。**`.qc-config.json` を削除する必要はありません**（現在の設定が画面に読み込まれ、保存すると上書きされます）。
+
+```bash
+python3 ~/.qc-tools/qc_setup_server.py "$(pwd)"
+```
+
+GUIを使わずコマンドだけで変えることもできます：
+
+```bash
+# 例：A5 と B10 をスキップする設定に変更
+python3 ~/.qc-tools/qc_setup_server.py --non-interactive --force \
+  --cms wp --blog --skip A5,B10 "$(pwd)"
+```
 
 ## チェック項目（全66項目）
 

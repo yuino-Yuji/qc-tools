@@ -424,8 +424,32 @@ async function saveConfig() {
 // 自オリジンの設定サーバーが URL に付与したワンタイムトークン（?t=...）
 const QC_TOKEN = new URLSearchParams(location.search).get('t') || '';
 
+// 既存 .qc-config.json の内容を画面へ復元する（設定し直しのため開き直した場合）。
+function restoreConfig(cur) {
+  const cmsRadio = document.querySelector(`input[name="cms"][value="${cur.cms === 'static' ? 'static' : 'wp'}"]`);
+  if (cmsRadio) cmsRadio.checked = true;
+  document.getElementById('has-blog').checked = !!cur.blog;
+  const skip = Array.isArray(cur.skip) ? cur.skip : [];
+  CATEGORIES.forEach(cat => cat.items.forEach(item => {
+    const chk = document.getElementById(`chk-${item.id}`);
+    if (chk) chk.checked = !skip.includes(item.id);
+  }));
+  const notes = document.getElementById('notes');
+  if (notes && typeof cur.notes === 'string') notes.value = cur.notes;
+  onCmsChange();
+  onBlogChange();
+  // 保存時のプリセット名を維持する（custom は「個別に組んだ設定」の意味なので触らない）
+  if (cur.preset && PRESETS[cur.preset]) {
+    activePreset = cur.preset;
+    const btn = document.getElementById(`preset-${cur.preset}`);
+    if (btn) btn.classList.add('active');
+  }
+  updateCounts();
+}
+
 async function init() {
   renderItems();
+  let restored = false;
   try {
     const res = await fetch('/info', { headers: { 'X-QC-Token': QC_TOKEN } });
     const data = await res.json();
@@ -435,10 +459,30 @@ async function init() {
       const el = document.getElementById('pagespeed-api-key');
       el.placeholder = '設定済み（変更する場合のみ入力）';
     }
+    if (data.current) {
+      restoreConfig(data.current);
+      restored = true;
+      const p = document.getElementById('project-path');
+      p.textContent += '（既存の設定を読み込みました）';
+    }
   } catch (e) {
     document.getElementById('project-path').textContent = 'プロジェクト: 不明';
   }
-  applyPreset('lp');
+  // 既存設定が無い場合の初期状態は「全項目チェック」にする。
+  // 以前は applyPreset('lp') で開いていたため、画面を開いて何も触らず保存すると
+  // LP プリセットのスキップがそのまま採用され、意図せず検査対象が減っていた
+  // （＝プリセットを選んでいないのに選んだ状態で始まる）。
+  if (!restored) {
+    CATEGORIES.forEach(cat => cat.items.forEach(item => {
+      const chk = document.getElementById(`chk-${item.id}`);
+      if (chk) chk.checked = true;
+    }));
+    document.getElementById('has-blog').checked = true;   // I1〜I3 も既定で有効
+    onCmsChange();
+    onBlogChange();
+    activePreset = null;
+    updateCounts();
+  }
 }
 
 init();
