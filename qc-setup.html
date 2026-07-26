@@ -395,7 +395,7 @@ async function saveConfig() {
   try {
     const res = await fetch('/save', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-QC-Token': QC_TOKEN },
       body: JSON.stringify(config)
     });
     const data = await res.json();
@@ -413,14 +413,19 @@ async function saveConfig() {
   }
 }
 
+// 自オリジンの設定サーバーが URL に付与したワンタイムトークン（?t=...）
+const QC_TOKEN = new URLSearchParams(location.search).get('t') || '';
+
 async function init() {
   renderItems();
   try {
-    const res = await fetch('/info');
+    const res = await fetch('/info', { headers: { 'X-QC-Token': QC_TOKEN } });
     const data = await res.json();
     document.getElementById('project-path').textContent = 'プロジェクト: ' + data.project;
-    if (data.pagespeed_api_key) {
-      document.getElementById('pagespeed-api-key').value = data.pagespeed_api_key;
+    // APIキーの値はサーバーから返さない（露出防止）。設定済みなら placeholder で示す。
+    if (data.has_pagespeed_api_key) {
+      const el = document.getElementById('pagespeed-api-key');
+      el.placeholder = '設定済み（変更する場合のみ入力）';
     }
   } catch (e) {
     document.getElementById('project-path').textContent = 'プロジェクト: 不明';

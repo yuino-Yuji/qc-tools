@@ -59,9 +59,21 @@ target_url: チェック対象のURL（http/https で始まる、または補完
 - `IS_WP`: cms=wp または Step 1 の自動検出でWordPressを確認した場合 true
 - `HAS_BLOG`: blog 指定時 true
 
-**フェーズ別のチェック対象：**
-- `build`（構築後）: Step 3 の HTML/CSS チェックのみ実行。Step 2（Playwright）はスキップ。
-- `server`（サーバー後）: Step 2（Playwright）+ Step 3 の HTML/CSS チェックを両方実行。
+**フェーズ別のチェック対象（各 Step の実行可否を機械的に判定）：**
+
+| Step | 内容 | build | server |
+|---|---|:---:|:---:|
+| Step 1 | WordPress 自動検出 | 実行 | 実行 |
+| Step 1.5 | 一時ディレクトリ作成 | 実行 | 実行 |
+| Step 2 | Playwright 有無確認 | スキップ | 実行 |
+| Step 3 | Playwright チェック（B5・B6・B7・B9・B11） | スキップ | 実行 |
+| Step 4 | HTML/CSS 自動チェック（Python） | 実行 | 実行 |
+| Step 5 | W3C バリデーター（B1） | 実行 | 実行 |
+| Step 6 | PageSpeed（F1・F2） | スキップ | 実行 |
+| Step 6.5 | WP-CLI（ローカルのみ） | 実行 | 実行 |
+
+- `build`（構築後・ローカル確認）: Playwright（Step 2/3）と PageSpeed（Step 6）を**スキップ**。対象の B5・B6・B7・B9・B11・F1・F2 は `🚫 未測定（build フェーズ対象外）` とする。
+- `server`（サーバー後・省略時）: 全 Step を実行。
 
 以下の手順でWebサイトの品質チェックを実行し、全66項目のレポートを出力してください。
 
@@ -71,14 +83,52 @@ target_url: チェック対象のURL（http/https で始まる、または補完
 
 cms 引数が指定されている場合はこのステップをスキップして IS_WP を引数から設定してください。
 
-cms 未指定の場合は以下を実行してください：
+cms 未指定の場合は以下を実行してください（`curl` に依存せず、他ステップと同じ Python の HTTP クライアントで判定します）：
 
 ```bash
-curl -s -o /dev/null -w "%{http_code}" {TARGET_URL}wp-json/wp/v2/ 2>/dev/null
+python3 - "{TARGET_URL}" <<'PY'
+import sys, ssl
+from urllib.request import urlopen, Request
+from urllib.parse import urljoin
+from urllib.error import HTTPError
+url = sys.argv[1]
+if not url.startswith(('http://', 'https://')): url = 'https://' + url
+if not url.endswith('/'): url += '/'
+api = urljoin(url, 'wp-json/wp/v2/')   # 文字列連結ではなく urljoin（末尾スラッシュ有無に強い）
+ctx = ssl.create_default_context()
+try:
+    r = urlopen(Request(api, headers={'User-Agent': 'Mozilla/5.0'}), context=ctx, timeout=8)
+    code = getattr(r, 'status', getattr(r, 'code', 0))
+except HTTPError as e:
+    code = e.code
+except Exception:
+    code = None
+# REST API が 200、または 401/403（存在するが制限）→ WordPress。到達不能 → 検出不能。
+if code == 200 or code in (401, 403): print('WORDPRESS')
+elif code is None: print('UNKNOWN')
+else: print('STATIC')
+PY
 ```
 
-- `200` → IS_WP=true（WordPress を検出）
-- その他 → IS_WP=false（Static サイトとして扱う）
+- `WORDPRESS` → IS_WP=true（WordPress を検出）
+- `STATIC` → IS_WP=false（Static サイトとして扱う）
+- `UNKNOWN` → 到達不能（ネットワーク/証明書エラー等）で**自動判定できず**。Static と決めつけず、ユーザーに `cms` の明示（`wp` / `static`）を依頼するか、レポートに「CMS 自動判定不能」と明記すること。
+
+---
+
+## Step 1.5: 一時ファイル用の作業ディレクトリを作成（毎回必須）
+
+このチェック実行で生成する一時ファイル（Playwright スクリプト・スクリーンショット・HTML チェックスクリプト・Sheets 用 JSON）は、**実行ごとに一意なディレクトリ**へ置く。固定名（`/tmp/qc_*`）だと、複数サイトを同時にチェックした際に後発の実行が先発のファイルを上書きし、別サイトのスクリプト・スクショ・結果が混線する。
+
+以下を最初に一度だけ実行し、以降の全ステップで `$QC_RUN_DIR` を使うこと：
+
+```bash
+QC_RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qc.XXXXXX")"
+echo "作業ディレクトリ: $QC_RUN_DIR"
+```
+
+- 以降の一時ファイルは必ず `$QC_RUN_DIR/` 配下に作成する（`/tmp/qc_*` の固定名は使わない）。
+- チェック完了後、`rm -rf "$QC_RUN_DIR"` で**この実行が作成したディレクトリだけ**を削除する（他ジョブのファイルに触れない）。残したい証跡（スクショ等）は削除前に恒久的な出力先へコピーする。
 
 ---
 
@@ -103,13 +153,15 @@ node -e "require(require('os').homedir() + '/.qc-tools/node_modules/playwright')
 
 server フェーズかつ Playwright が使用可能な場合のみ実行してください。
 
-以下のJavaScriptを `/tmp/qc_playwright.js` に書き込み、`node /tmp/qc_playwright.js "{TARGET_URL}"` で実行してください。
+以下のJavaScriptを `$QC_RUN_DIR/qc_playwright.js` に書き込み、`node "$QC_RUN_DIR/qc_playwright.js" "{TARGET_URL}" "$QC_RUN_DIR"` で実行してください（第2引数の出力ディレクトリにスクリーンショットが保存されます）。
 
 ```javascript
 const { chromium } = require(require('os').homedir() + '/.qc-tools/node_modules/playwright');
 
 const url = process.argv[2];
 if (!url) { console.log(JSON.stringify({ error: 'URL未指定' })); process.exit(1); }
+// スクリーンショットの出力先（実行ごとに一意なディレクトリ。未指定時のみ OS の一時領域）
+const outDir = process.argv[3] || require('os').tmpdir();
 
 const VIEWPORTS = [
   { name: 'mobile',  width: 375,  height: 812 },
@@ -136,33 +188,64 @@ async function main() {
       const horizontalScroll = await page.evaluate(() =>
         document.documentElement.scrollWidth > document.documentElement.clientWidth + 2
       );
-      const hasAnimations = await page.evaluate(() =>
-        Array.from(document.querySelectorAll('*')).some(el => {
+      // B5: 水平スクロール以外の崩れの手がかりとして、ビューポート幅を超えて
+      // はみ出している要素を拾う（自動判定の補助。最終判断はスクショ目視）。
+      const overflowElements = await page.evaluate((vw) => {
+        const bad = [];
+        document.querySelectorAll('body *').forEach(el => {
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.right > vw + 2) {
+            bad.push({ tag: el.tagName.toLowerCase(), cls: (el.className && el.className.toString().slice(0, 40)) || '', right: Math.round(r.right) });
+          }
+        });
+        return bad.slice(0, 10);
+      }, vp.width);
+      // B9: アニメーション「定義の有無」のみ自動判定（挙動の正しさは目視）。
+      // prefers-reduced-motion 対応の有無も拾う。
+      const anim = await page.evaluate(() => {
+        const defined = Array.from(document.querySelectorAll('*')).some(el => {
           const s = window.getComputedStyle(el);
           return s.animationName !== 'none' || parseFloat(s.transitionDuration) > 0;
-        })
-      );
+        });
+        const reducedMotionHandled = Array.from(document.styleSheets).some(ss => {
+          try { return Array.from(ss.cssRules).some(r => r.conditionText && r.conditionText.includes('prefers-reduced-motion')); }
+          catch (e) { return false; }
+        });
+        return { defined, reducedMotionHandled };
+      });
 
-      // B7: ハンバーガーメニューの存在確認（mobile のみ）
-      let hamburgerExists = false;
+      // B7: ハンバーガーメニューを実際に操作して「開くか」まで確認（mobile のみ）
+      let b7 = { toggle_found: false, opens: null };
       if (vp.name === 'mobile') {
-        hamburgerExists = await page.evaluate(() => {
-          const selectors = [
-            '[class*="hamburger"]', '[class*="burger"]', '[class*="menu-toggle"]',
+        b7 = await page.evaluate(async () => {
+          const sels = ['[class*="hamburger"]', '[class*="burger"]', '[class*="menu-toggle"]',
             '[class*="nav-toggle"]', '[aria-label*="メニュー"]', '[aria-label*="menu"]',
-            'button[class*="nav"]', '[class*="drawer"]'
-          ];
-          return selectors.some(s => document.querySelector(s) !== null);
+            'button[class*="nav"]', '[class*="drawer-toggle"]', '[class*="toggle"]'];
+          let toggle = null;
+          for (const s of sels) { const el = document.querySelector(s); if (el) { toggle = el; break; } }
+          if (!toggle) return { toggle_found: false, opens: null };
+          const navs = Array.from(document.querySelectorAll('nav, [class*="drawer"], [class*="menu"], [id*="menu"]'));
+          const visCount = () => navs.reduce((a, n) => {
+            const s = getComputedStyle(n);
+            return a + (n.getBoundingClientRect().height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0' ? 1 : 0);
+          }, 0);
+          const before = visCount();
+          try { toggle.click(); } catch (e) {}
+          await new Promise(r => setTimeout(r, 400));
+          const expanded = toggle.getAttribute('aria-expanded');
+          return { toggle_found: true, opens: visCount() > before || expanded === 'true' };
         });
       }
 
-      const ssPath = `/tmp/qc_ss_${vp.name}.png`;
+      const ssPath = `${outDir}/qc_ss_${vp.name}.png`;
       await page.screenshot({ path: ssPath, fullPage: false });
 
       results.viewports[vp.name] = {
         horizontal_scroll: horizontalScroll,
-        has_animations: hasAnimations,
-        hamburger_exists: hamburgerExists,
+        overflow_elements: overflowElements,
+        has_animations: anim.defined,
+        reduced_motion_handled: anim.reducedMotionHandled,
+        hamburger: b7,
         screenshot: ssPath,
         console_errors: ce,
         network_errors: ne
@@ -178,12 +261,24 @@ async function main() {
   await browser.close();
 
   const ok_vps = Object.values(results.viewports).filter(v => !v.error);
-  results.check_B5 = { ok: ok_vps.length === VIEWPORTS.length, per_viewport: Object.fromEntries(Object.entries(results.viewports).filter(([,v])=>!v.error).map(([k,v])=>[k, v.horizontal_scroll ? 'NG' : 'OK'])) };
-  results.check_B6 = { ok: ok_vps.every(v => !v.horizontal_scroll), detail: Object.fromEntries(Object.entries(results.viewports).filter(([,v])=>!v.error).map(([k,v])=>[k, v.horizontal_scroll ? '水平スクロールあり' : 'OK'])) };
-  results.check_B7 = { hamburger_on_mobile: results.viewports['mobile']?.hamburger_exists ?? null };
-  results.check_B9 = { animations_detected: ok_vps.some(v => v.has_animations) };
-  results.check_B11_console = { ok: allConsoleErrors.length === 0, errors: [...new Set(allConsoleErrors)].slice(0, 10) };
-  results.check_B11_network = { ok: allNetworkErrors.length === 0, errors: [...new Map(allNetworkErrors.map(e=>[e.url,e])).values()].slice(0, 10) };
+  // 全ビューポートで読込に成功していなければ「判定不能」とし、合格にしない。
+  // （空配列に対する .every() は true を返すため、読込全滅を誤合格に変換してしまう）
+  const all_ok = ok_vps.length === VIEWPORTS.length;
+  const nav_errors = Object.fromEntries(Object.entries(results.viewports).filter(([,v])=>v.error).map(([k,v])=>[k, v.error]));
+  // B5 は水平スクロール＋はみ出し要素を自動で拾うが、崩れ全般（重なり・文字切れ等）は
+  // 自動判定しきれないため partial 扱い。最終判断はスクショ目視（レポートで 🔍/👁）。
+  const overflow_detail = Object.fromEntries(Object.entries(results.viewports).filter(([,v])=>!v.error).map(([k,v])=>[k, v.overflow_elements||[]]));
+  const any_overflow = ok_vps.some(v => v.horizontal_scroll || (v.overflow_elements||[]).length>0);
+  results.check_B5 = { ok: all_ok, partial: true, measured: ok_vps.length, expected: VIEWPORTS.length, nav_errors, overflow_signals: any_overflow, overflow_detail, note: '崩れ全般はスクショ目視で確認' };
+  results.check_B6 = { ok: all_ok && ok_vps.every(v => !v.horizontal_scroll), measured: ok_vps.length, expected: VIEWPORTS.length, nav_errors, detail: Object.fromEntries(Object.entries(results.viewports).filter(([,v])=>!v.error).map(([k,v])=>[k, v.horizontal_scroll ? '水平スクロールあり' : 'OK'])) };
+  // B7 は「開く」まで自動確認できたら ok、トグル未検出/操作不能は判定不能（👁）。
+  const m = results.viewports['mobile'];
+  const b7 = m && !m.error ? m.hamburger : null;
+  results.check_B7 = { toggle_found: b7 ? b7.toggle_found : null, opens: b7 ? b7.opens : null, ok: b7 && b7.toggle_found ? b7.opens : null, note: b7 && b7.toggle_found ? '' : 'トグル未検出のため目視確認' };
+  // B9 は「アニメーション定義の有無」のみ自動判定。挙動の正しさは目視。
+  results.check_B9 = { animations_defined: ok_vps.some(v => v.has_animations), reduced_motion_handled: ok_vps.some(v => v.reduced_motion_handled), measured: ok_vps.length, expected: VIEWPORTS.length, note: '定義有無のみ自動。挙動の正しさは目視（👁）' };
+  results.check_B11_console = { ok: all_ok && allConsoleErrors.length === 0, measured: ok_vps.length, expected: VIEWPORTS.length, errors: [...new Set(allConsoleErrors)].slice(0, 10) };
+  results.check_B11_network = { ok: all_ok && allNetworkErrors.length === 0, measured: ok_vps.length, expected: VIEWPORTS.length, errors: [...new Map(allNetworkErrors.map(e=>[e.url,e])).values()].slice(0, 10) };
   results.screenshots = VIEWPORTS.filter(vp => !results.viewports[vp.name]?.error).map(vp => ({ viewport: vp.name, path: results.viewports[vp.name]?.screenshot }));
 
   console.log(JSON.stringify(results, null, 2));
@@ -195,14 +290,14 @@ main().catch(e => { console.log(JSON.stringify({ error: e.message })); process.e
 
 ## Step 4: HTML/CSS 自動チェック
 
-以下のPythonスクリプトを `/tmp/qc_html.py` に書き込み、`python3 /tmp/qc_html.py "{TARGET_URL}"` で実行してください。
+以下のPythonスクリプトを `$QC_RUN_DIR/qc_html.py` に書き込み、`python3 "$QC_RUN_DIR/qc_html.py" "{TARGET_URL}"` で実行してください。
 **Python標準ライブラリのみ（pip install 不要）**
 
 ```python
 #!/usr/bin/env python3
 import sys, json, ssl, time, re
-from urllib.request import urlopen, Request
-from urllib.error import HTTPError
+from urllib.request import urlopen, Request, build_opener, HTTPRedirectHandler, HTTPSHandler, HTTPHandler
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 from html.parser import HTMLParser
 
@@ -210,20 +305,55 @@ TARGET = sys.argv[1] if len(sys.argv) > 1 else ''
 if not TARGET.startswith(('http://', 'https://')):
     TARGET = 'https://' + TARGET
 
+# 証明書検証は既定で有効（ホスト名・チェーンを検証）。ctx_insecure は
+# 「証明書エラーを検出したうえで、HTML だけは解析するため」のフォールバック専用。
 ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
+ctx_insecure = ssl._create_unverified_context()
 HEADERS = {'User-Agent': 'Mozilla/5.0 (compatible; SiteQualityChecker/1.0)', 'Accept': 'text/html,*/*;q=0.9', 'Accept-Language': 'ja,en;q=0.8'}
 
-def fetch(url, method='GET', timeout=10):
+def _classify_err(e):
+    # urlopen は SSL 証明書エラーを URLError でラップするため reason を見て分類する。
+    # 証明書エラーはリンク切れ/403と区別できるよう専用プレフィックスで返す。
+    reason = getattr(e, 'reason', e)
+    if isinstance(reason, ssl.SSLCertVerificationError) or isinstance(e, ssl.SSLCertVerificationError):
+        src = reason if isinstance(reason, ssl.SSLError) else e
+        return 'CERT_ERROR:' + str(getattr(src, 'verify_message', None) or getattr(src, 'reason', src))
+    if isinstance(reason, ssl.SSLError) or isinstance(e, ssl.SSLError):
+        return f'SSL_ERROR:{reason}'
+    return str(reason)
+
+def fetch(url, method='GET', timeout=10, verify=True):
+    context = ctx if verify else ctx_insecure
     try:
         req = Request(url, headers=HEADERS, method=method)
-        resp = urlopen(req, context=ctx, timeout=timeout)
+        resp = urlopen(req, context=context, timeout=timeout)
         return resp, None
     except HTTPError as e:
         return e, None
+    except (URLError, ssl.SSLError) as e:
+        return None, _classify_err(e)
     except Exception as e:
         return None, str(e)
+
+class _NoRedirect(HTTPRedirectHandler):
+    # リダイレクトを追跡せず、最初のレスポンス（301/308 等）をそのまま返す
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def fetch_no_redirect(url, method='HEAD', timeout=8, verify=True):
+    context = ctx if verify else ctx_insecure
+    try:
+        opener = build_opener(_NoRedirect, HTTPSHandler(context=context), HTTPHandler)
+        req = Request(url, headers=HEADERS, method=method)
+        resp = opener.open(req, timeout=timeout)
+        return resp, None
+    except HTTPError as e:
+        # redirect_request=None のため 3xx は HTTPError（e.code に 301/308 が入る）
+        return e, None
+    except Exception as e:
+        return None, str(e)
+
+VOID_ELEMENTS={'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
 
 class HTMLAnalyzer(HTMLParser):
     def __init__(self):
@@ -236,7 +366,10 @@ class HTMLAnalyzer(HTMLParser):
         self.h_tags=[]; self._texts=[]; self.css_links=[]
 
     def handle_starttag(self, tag, attrs):
-        a=dict(attrs); self._stack.append(tag)
+        a=dict(attrs)
+        # void 要素（終了タグを持たない）はスタックに積まない。積むと終了タグ処理で
+        # pop されず、以降の見出しテキスト抽出・階層判定がずれる（BUG-012）。
+        if tag not in VOID_ELEMENTS: self._stack.append(tag)
         if tag=='body': self.in_head=False
         elif tag=='title': self.in_title=True
         elif tag=='meta':
@@ -283,18 +416,25 @@ class HTMLAnalyzer(HTMLParser):
 
 # ── ページ取得 ──
 start=time.time()
+cert_error=None
 resp,err=fetch(TARGET)
+if err and err.startswith('CERT_ERROR'):
+    # 証明書エラーを記録したうえで、HTML 解析のためだけに検証なしで再取得する。
+    # E1 は cert_error があれば不合格にする（検証なし取得を「合格」にはしない）。
+    cert_error=err.split(':',1)[1] if ':' in err else err
+    resp,err=fetch(TARGET, verify=False)
 load_time=round(time.time()-start,2)
 if err or resp is None:
-    print(json.dumps({'error':f'取得失敗:{err}'})); sys.exit(1)
+    print(json.dumps({'error':f'取得失敗:{err}','cert_error':cert_error},ensure_ascii=False)); sys.exit(1)
 
 html=resp.read().decode('utf-8',errors='replace')
 status=getattr(resp,'status',getattr(resp,'code',0))
 resp_headers={k.lower():v for k,v in dict(getattr(resp,'headers',{})).items()}
 
 parser=HTMLAnalyzer()
+parse_error=None
 try: parser.feed(html)
-except: pass
+except Exception as e: parse_error=str(e)[:120]  # 握りつぶさず記録する（BUG-012）
 
 full_text=' '.join(parser._texts)
 parsed=urlparse(TARGET)
@@ -315,29 +455,65 @@ DUMMY=['lorem ipsum','ダミーテキスト','サンプルテキスト','ここ�
 found_dummy=[p for p in DUMMY if p in full_text.lower()]
 R['check_A4']={'ok':len(found_dummy)==0,'found':found_dummy}
 
-# [C1] 画像取得確認（最大8件）
-broken_imgs=[]
-for img in parser.images[:8]:
-    src=img['src']
-    if not src or src.startswith('data:'): continue
-    r,e=fetch(urljoin(TARGET,src),method='HEAD',timeout=6)
+def check_resource(full, timeout=6):
+    # HEAD で確認し、405/403/エラー/0 のときは GET にフォールバックする。
+    r,e=fetch(full,method='HEAD',timeout=timeout)
     code=getattr(r,'code',getattr(r,'status',0)) if r else 0
-    if e or code>=400: broken_imgs.append(src)
-R['check_C1']={'ok':len(broken_imgs)==0,'broken':broken_imgs}
+    if e or code in (403,405) or code==0:
+        r,e=fetch(full,method='GET',timeout=timeout+2)
+        code=getattr(r,'code',getattr(r,'status',0)) if r else 0
+    ctype=''
+    try: ctype=dict(getattr(r,'headers',{})).get('Content-Type','') if r else ''
+    except Exception: pass
+    return code,e,ctype
 
-# [C2] リンク切れ（最大15件）
-broken_links,checked=[],0
+# [C1] 画像取得確認（重複排除した全画像 = <img> src + srcset + CSS背景。HEAD失敗時はGETフォールバック）
+C1_CAP=40
+img_urls=[]; _seen=set()
+for i in parser.images:
+    if i['src']: img_urls.append(i['src'])
+for m in re.finditer(r'srcset\s*=\s*["\']([^"\']+)["\']', html, re.I):
+    for cand in m.group(1).split(','):
+        u=cand.strip().split(' ')[0]
+        if u: img_urls.append(u)
+for m in re.finditer(r'url\(\s*["\']?([^"\')]+\.(?:png|jpe?g|gif|webp|svg|avif)[^"\')]*)', html, re.I):
+    img_urls.append(m.group(1))
+_imgs=[]
+for u in img_urls:
+    if u.startswith('data:'): continue
+    full=urljoin(TARGET,u)
+    if not full.startswith('http') or full in _seen: continue
+    _seen.add(full); _imgs.append(full)
+broken_imgs=[]
+for full in _imgs[:C1_CAP]:
+    code,e,ctype=check_resource(full)
+    if e or code>=400:
+        broken_imgs.append({'url':full,'status':code,'error':(e or '')[:60]})
+    elif ctype and 'image' not in ctype.lower() and 'svg' not in ctype.lower() and 'octet-stream' not in ctype.lower():
+        broken_imgs.append({'url':full,'status':code,'note':f'非画像Content-Type:{ctype}'})
+c1_checked=min(len(_imgs),C1_CAP)
+# checked < total は部分確認。レポートでは 🔍 とし checked/total を明記する。
+R['check_C1']={'ok':len(broken_imgs)==0,'broken':broken_imgs[:20],'checked':c1_checked,'total':len(_imgs),'capped':len(_imgs)>C1_CAP,'partial':c1_checked<len(_imgs),'note':'srcset・CSS背景も対象。JS遅延読込分は静的検査対象外'}
+
+# [C2] リンク切れ（内部リンクは全件、外部は上限付き。重複排除・HEAD失敗時GETフォールバック）
+INT_CAP=60; EXT_CAP=30
+_seenl=set(); internal=[]; external=[]
 for href in parser.links:
     if href.startswith(('#','mailto:','tel:','javascript:','data:')): continue
-    full_link=urljoin(TARGET,href)
-    if not full_link.startswith('http'): continue
-    r,e=fetch(full_link,method='HEAD',timeout=6)
-    code=getattr(r,'code',getattr(r,'status',0)) if r else 0
-    if e: broken_links.append({'url':full_link,'error':str(e)[:60]})
-    elif code>=400: broken_links.append({'url':full_link,'status':code})
-    checked+=1
-    if checked>=15: break
-R['check_C2']={'ok':len(broken_links)==0,'broken':broken_links,'checked':checked,'total':len(parser.links)}
+    full=urljoin(TARGET,href)
+    if not full.startswith('http'): continue
+    full=full.split('#')[0]
+    if full in _seenl: continue
+    _seenl.add(full)
+    (internal if urlparse(full).netloc==parsed.netloc else external).append(full)
+to_check=internal[:INT_CAP]+external[:EXT_CAP]
+broken_links=[]
+for full in to_check:
+    code,e,_=check_resource(full)
+    scope='internal' if urlparse(full).netloc==parsed.netloc else 'external'
+    if e: broken_links.append({'url':full,'scope':scope,'error':str(e)[:60]})
+    elif code>=400: broken_links.append({'url':full,'scope':scope,'status':code})
+R['check_C2']={'ok':len(broken_links)==0,'broken':broken_links[:20],'checked':len(to_check),'unique_total':len(_seenl),'internal':len(internal),'external':len(external),'capped':len(internal)>INT_CAP or len(external)>EXT_CAP}
 
 # [C4/C5] フォーム構造
 form_issues=[]
@@ -345,53 +521,102 @@ for f in parser.forms:
     if not f['action']: form_issues.append(f'action属性なし (id={f["id"] or "不明"})')
 R['check_C4_C5']={'forms_count':len(parser.forms),'issues':form_issues}
 
-# [C8] 404ページ
+# [C8] 404ページ（ステータスと独自デザイン/導線を分けて評価。デザイン最終判断は目視）
 test_404=f"{parsed.scheme}://{parsed.netloc}/qc-test-nonexistent-page-99999"
 r404,_=fetch(test_404,timeout=8)
 code404=getattr(r404,'code',getattr(r404,'status',0)) if r404 else 0
-R['check_C8']={'ok':code404==404,'received_status':code404}
+body404=''
+try: body404=r404.read().decode('utf-8',errors='replace')[:20000] if r404 else ''
+except Exception: pass
+R['check_C8']={'ok':code404==404,'received_status':code404,'soft_404':code404==200,'has_layout':bool(re.search(r'<nav\b|<header\b|<footer\b',body404,re.I)),'has_home_link':bool(re.search(r'href=["\']?/(?:["\'\s>]|$)',body404,re.I)),'note':'ステータスのみ自動。独自デザイン/導線は目視'}
 
-# [D1] OGP
+# [D1] OGP（title/image/description を分けて評価。og:image の到達性も確認）
 og_title=parser.metas.get('og:title','')
 og_image=parser.metas.get('og:image','')
 og_description=parser.metas.get('og:description','')
-R['check_D1']={'ok':bool(og_title and og_image),'og_title':og_title,'og_image':og_image,'og_description':og_description}
+og_url=parser.metas.get('og:url','')
+img_ok=None
+if og_image:
+    code,e,_=check_resource(urljoin(TARGET,og_image))
+    img_ok=(not e) and code<400
+R['check_D1']={'ok':bool(og_title and og_image),'complete':bool(og_title and og_image and og_description),'og_title':og_title,'og_image':og_image,'og_image_reachable':img_ok,'og_description':og_description,'og_url':og_url,'note':'ok=title+image。descriptionを含む完全性はcomplete'}
 
 # [D2] canonical + www リダイレクト
+# リダイレクトを追跡すると 301 が最終 200 に化けて「正規化されていない」と誤判定するため、
+# fetch_no_redirect で最初のレスポンス（301/308）を直接見る。
 netloc=parsed.netloc
 if netloc.startswith('www.'):
     alt_url=f"{parsed.scheme}://{netloc[4:]}{parsed.path}"
 else:
     alt_url=f"{parsed.scheme}://www.{netloc}{parsed.path}"
-r_alt,_=fetch(alt_url,method='HEAD',timeout=8)
+r_alt,e_alt=fetch_no_redirect(alt_url,method='HEAD',timeout=8)
 alt_status=getattr(r_alt,'status',getattr(r_alt,'code',0)) if r_alt else 0
-R['check_D2']={'canonical':parser.canonical,'canonical_set':bool(parser.canonical),'www_alt_status':alt_status,'www_normalized':alt_status in (301,308)}
+alt_location=''
+try: alt_location=dict(getattr(r_alt,'headers',{})).get('Location','') or ''
+except Exception: pass
+R['check_D2']={'canonical':parser.canonical,'canonical_set':bool(parser.canonical),'www_alt_status':alt_status,'www_alt_location':alt_location,'www_alt_error':e_alt,'www_normalized':alt_status in (301,308)}
 
-# [D3] sitemap.xml
+# [D3] sitemap.xml（存在＋XML本文の妥当性）
 sitemap_url=f"{parsed.scheme}://{parsed.netloc}/sitemap.xml"
 r_sm,_=fetch(sitemap_url,timeout=8)
 sm_status=getattr(r_sm,'status',getattr(r_sm,'code',0)) if r_sm else 0
-R['check_D3']={'ok':sm_status==200,'status':sm_status}
+sm_body=''; sm_ctype=''
+try:
+    if r_sm and sm_status==200:
+        sm_body=r_sm.read().decode('utf-8',errors='replace')[:5000]
+        sm_ctype=dict(getattr(r_sm,'headers',{})).get('Content-Type','')
+except Exception: pass
+sm_is_xml=sm_body.lstrip().startswith('<?xml') or '<urlset' in sm_body or '<sitemapindex' in sm_body
+R['check_D3']={'ok':sm_status==200 and sm_is_xml,'status':sm_status,'content_type':sm_ctype,'looks_like_xml':sm_is_xml,'note':'200かつXML本文で合格'}
 
-# [D4] robots.txt
+# [D4] robots.txt（存在＋内容：Sitemap行・全体Disallow）
 robots_url=f"{parsed.scheme}://{parsed.netloc}/robots.txt"
 r_rb,_=fetch(robots_url,timeout=8)
 rb_status=getattr(r_rb,'status',getattr(r_rb,'code',0)) if r_rb else 0
-R['check_D4']={'ok':rb_status==200}
+rb_body=''
+try:
+    if r_rb and rb_status==200: rb_body=r_rb.read().decode('utf-8',errors='replace')[:5000]
+except Exception: pass
+R['check_D4']={'ok':rb_status==200,'status':rb_status,'has_sitemap_directive':bool(re.search(r'(?im)^\s*sitemap\s*:',rb_body)),'disallow_root':bool(re.search(r'(?im)^\s*disallow:\s*/\s*$',rb_body)),'note':'200で設置。Sitemap行有無・Disallow:/ の有無も記載'}
 
-# [D5] no-index チェック
+# [D5] no-index チェック（meta robots + X-Robots-Tag ヘッダー。トップページのみ・下層は別途）
 robots_meta=parser.metas.get('robots','')
-R['check_D5']={'ok':'noindex' not in robots_meta.lower(),'robots_meta':robots_meta}
+x_robots=resp_headers.get('x-robots-tag','')
+_noindex=('noindex' in robots_meta.lower()) or ('noindex' in x_robots.lower())
+R['check_D5']={'ok':not _noindex,'robots_meta':robots_meta,'x_robots_tag':x_robots,'scope':'top-page-only','note':'meta と X-Robots-Tag 両方を確認。下層ページは未検査'}
 
 # [D6] 構造化データ
 R['check_D6']={'ok':len(parser.structured_data)>0,'count':len(parser.structured_data)}
 
 # [E1/E2] セキュリティ
-R['check_E1']={'is_https':TARGET.startswith('https://'),'hsts':bool(resp_headers.get('strict-transport-security'))}
-R['check_E2']={'x_content_type_options':bool(resp_headers.get('x-content-type-options')),'x_frame_options':bool(resp_headers.get('x-frame-options')),'csp':bool(resp_headers.get('content-security-policy'))}
+# 混在コンテンツ：HTTPS ページ内で http:// からロードされる「サブリソース」を検出する。
+# <a href> のナビゲーションリンクは混在コンテンツではないので対象外。
+# 検出範囲は静的 HTML のみ（JS で後から挿入されるリソースは対象外＝別途 Playwright/目視）。
+mixed=[]
+if TARGET.startswith('https://'):
+    for i in parser.images:
+        if i['src'].startswith('http://'): mixed.append(i['src'])
+    for c in parser.css_links:
+        if c.startswith('http://'): mixed.append(c)
+    for m in re.finditer(r'<(?:script|iframe|source|video|audio|embed|track|input|object)\b[^>]*?\b(?:src|poster|srcset|data)\s*=\s*["\']?(http://[^"\'\s>]+)', html, re.I):
+        mixed.append(m.group(1))
+    for m in re.finditer(r'url\(\s*["\']?(http://[^"\')\s]+)', html, re.I):
+        mixed.append(m.group(1))
+    mixed=[u for u in dict.fromkeys(mixed)][:20]
+R['check_E1']={'ok':TARGET.startswith('https://') and cert_error is None and len(mixed)==0,'is_https':TARGET.startswith('https://'),'hsts':bool(resp_headers.get('strict-transport-security')),'cert_valid':cert_error is None,'cert_error':cert_error,'mixed_content':mixed,'mixed_content_scope':'static-html-only','note':'混在は静的HTMLのみ検査。JS注入分はPlaywright/目視で確認'}
+R['check_E2']={'x_content_type_options':bool(resp_headers.get('x-content-type-options')),'x_frame_options':bool(resp_headers.get('x-frame-options')),'csp':bool(resp_headers.get('content-security-policy')),'referrer_policy':bool(resp_headers.get('referrer-policy')),'permissions_policy':bool(resp_headers.get('permissions-policy')),'checked_headers':['X-Content-Type-Options','X-Frame-Options','Content-Security-Policy','Referrer-Policy','Permissions-Policy'],'note':'この5ヘッダーのみ自動確認。未列挙ヘッダーを確認済みと記載しない'}
 
 # [F3] レスポンスタイム
-R['check_F3']={'ok':load_time<3.0,'load_time_sec':load_time,'note':'3秒未満で合格'}
+# [F3] TTFB（サーバー応答時間の中央値。ページ全体の表示時間ではない）
+ttfbs=[]
+for _ in range(3):
+    _t=time.time(); _r,_e=fetch(TARGET,method='HEAD',timeout=10)
+    if _r is not None: ttfbs.append(time.time()-_t)
+if ttfbs:
+    _s=sorted(ttfbs); ttfb=round(_s[len(_s)//2] if len(_s)%2 else (_s[len(_s)//2-1]+_s[len(_s)//2])/2,3)
+else:
+    ttfb=load_time
+R['check_F3']={'ok':ttfb<1.5,'ttfb_sec':ttfb,'samples':[round(x,3) for x in ttfbs],'metric':'TTFB','note':'TTFB(サーバー応答)。表示速度はPageSpeed/Navigation Timingで別測定'}
 
 # [H1] GA4 / GA タグ検出
 ga_found=any(k in html for k in ['gtag(','G-','UA-','google-analytics.com/analytics','googletagmanager.com/gtag'])
@@ -402,6 +627,7 @@ gtm_found='GTM-' in html or ('googletagmanager.com' in html and 'gtm.js' in html
 R['check_H2']={'detected':gtm_found}
 
 # AI分析用データ
+R['_parse_error']=parse_error   # HTML パースで例外が出た場合の記録（None が正常）
 R['_text']=full_text[:4000]
 R['_html_head']=html[:2000]
 R['_css_links']=[urljoin(TARGET,c) for c in parser.css_links[:5]]
@@ -455,7 +681,7 @@ https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url={TARGET_URL}&stra
 - `lighthouseResult.audits["uses-optimized-images"].score` と `displayValue` → 画像最適化
 - `lighthouseResult.audits["largest-contentful-paint"].displayValue` → LCP
 - `lighthouseResult.audits["total-blocking-time"].displayValue` → TBT
-- 429エラーの場合：APIキー未設定または上限超過。`~/.qc-tools/config.json` に `pagespeed_api_key` を設定してください。設定方法は README を参照。
+- **測定できなかった場合（`NO_KEY`・429・タイムアウト・API エラー等）**：F1・F2 は `⚠️ 要確認` にせず **`🚫 未測定`** とする（「問題の可能性あり」ではなく「測っていない」だから）。合否件数には数えない。429/未設定なら `~/.qc-tools/config.json` に `pagespeed_api_key` を設定して再測定できる旨を備考に書く。
 
 ---
 
@@ -463,7 +689,7 @@ https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url={TARGET_URL}&stra
 
 **IS_WP=true かつ TARGET_URL がローカル環境（`*.local` ドメインまたは `localhost` を含む）の場合のみ実行してください。**
 
-以下のPythonスクリプトを `/tmp/qc_wpcli.py` に書き込み、`python3 /tmp/qc_wpcli.py "{TARGET_URL}"` で実行してください。
+以下のPythonスクリプトを `$QC_RUN_DIR/qc_wpcli.py` に書き込み、`python3 "$QC_RUN_DIR/qc_wpcli.py" "{TARGET_URL}"` で実行してください。
 
 ```python
 #!/usr/bin/env python3
@@ -620,6 +846,12 @@ print(json.dumps(R, ensure_ascii=False, indent=2))
 Step 4 の `_text`・`_html_head`・`_css_links` を参照し、以下を分析してください。
 CSS URLがあれば上位1〜2件をWebFetchで取得して分析に使用してください。
 
+**分析範囲の限界と判定ルール（過大判定の禁止）：**
+- 入力は **本文先頭4000字・HTML先頭2000字・CSS上位数件・原則トップページのみ**。これはサイト全体ではない。
+- AI 由来項目（A1・A2・A3・A6・A9・B10）は、この範囲で問題が無くても **✅（全体合格）にしない**。「検査した範囲で未検出」＝ **🔍 部分確認** とし、`_text` の文字数・対象ページを備考に明記する。
+- **A5・A6・A7 はデザインカンプが無ければ「カンプ通り」を自動判定できない**。カンプ未提供時は ✅ にせず **👁 目視確認** とする（CSS から色・フォントの一覧を出すのは可だが、それは「カンプ一致の証明」ではない）。
+- 色・フォント・文字サイズは、CSS の静的文字列だけでなく、可能なら Playwright の `getComputedStyle`（主要要素）で裏取りする。静的抽出のみの場合はその旨を備考に書く。
+
 1. **誤字脱字（A1）**: 明らかなタイポ・不自然な日本語
 2. **表記ゆれ（A2）**: 同一概念の表記が混在していないか
 3. **スペルミス（A3）**: クラス名・属性値などの英語綴りミス
@@ -639,11 +871,25 @@ CSS URLがあれば上位1〜2件をWebFetchで取得して分析に使用して
 以下の形式でレポートを出力してください。
 
 **判定記号:**
-- ✅ 合格
-- ❌ 不合格（詳細を記載）
+- ✅ 合格（PASS）：**要件全体を自動で確認できた**場合のみ使用する
+- 🔍 部分確認（PARTIAL）：一部だけを自動確認した（全体の合格ではない）。**検査範囲を必ず併記**する（例「先頭8/全22画像を確認」）
+- ❌ 不合格（FAIL）：要件違反を確認（詳細を記載）
 - ⚠️ 要確認（問題の可能性あり）
-- 👁 目視確認が必要
+- 👁 目視確認が必要（MANUAL）
+- 🚫 未測定（NOT_MEASURED）：APIキー未設定・API失敗・読込失敗などで測定できなかった。**合否件数に数えない**
 - ➖ 対象外（理由を記載）
+
+**「合格（✅）」を付けてよい条件（厳守）：**
+1. 対応する `check_*` の `ok` が `true` であること。
+2. `measured`／`expected` フィールドがある項目（B5・B6・B11 等）は `measured === expected` であること。`measured < expected`（読込失敗等）は ✅ ではなく 🚫 未測定 とする。
+3. 備考に「目視推奨」「挙動は目視」「先頭N件のみ」等の**未確認事項がある項目は ✅ にしない**（🔍 部分確認 または 👁 とする）。
+4. E1 は `cert_valid=true` かつ `mixed_content` が空のときのみ ✅。証明書エラー／混在ありは ❌。JS 注入分は静的検査対象外のため、疑わしければ 🔍。
+
+**部分検査の項目（✅ にせず 🔍 部分確認 とし、検査件数／総件数を明記する）：**
+- C1（画像）：`check_C1` は先頭最大8件のみ。`check_B2.total`（全画像数）と比べ、全件確認でなければ 🔍。
+- C2（リンク）：`check_C2` は先頭最大15件（`checked`／`total` を併記）。全件でなければ 🔍。
+- E1（混在コンテンツ）：静的HTMLのみ検査。
+- A1・A2・A3・A6・A9（AI分析）：本文先頭4000字・原則トップページのみが入力。サイト全体の合格にはしない → 🔍（検査範囲を明記）。
 
 **IS_WP=false の場合:** WP専用項目（C10・E3・E4〜E8・F5・G1〜G6・J1）は `➖ 対象外（WordPress専用）` と記入してください。
 **HAS_BLOG=false の場合:** I1〜I3 は `➖ 対象外（ブログ機能なし）` と記入してください。
@@ -683,11 +929,11 @@ CSS URLがあれば上位1〜2件をWebFetchで取得して分析に使用して
 | B2 | alt属性の書き忘れがないか | check_B2 | alt未設定の画像URLを列挙 |
 | B3 | head内にtitle/meta/viewport/faviconが設定されているか | check_B3 | 各項目の有無を記載 |
 | B4 | HTML構造・セマンティクスは正しいか | check_B4＋AI | h1数・セマンティクス要素・見出し階層 |
-| B5 | レスポンシブで表示崩れがないか（SP/タブ/PC） | check_B5 | 各ビューポートの結果を記載 |
+| B5 | レスポンシブで表示崩れがないか（SP/タブ/PC） | check_B5＋👁 | 部分自動（はみ出し要素を検出）。overflow_signals があれば🔍/❌、崩れ全般はスクショ目視 |
 | B6 | 水平スクロールが発生していないか | check_B6 | mobile/tablet/desktop 各結果 |
-| B7 | スマホUIが適切か（ハンバーガー・タップサイズ等） | check_B7＋👁 | ハンバーガー検出結果を記載 |
+| B7 | スマホUIが適切か（ハンバーガー・タップサイズ等） | check_B7＋👁 | トグルを実操作。opens=false は❌、toggle未検出は👁。タップサイズは目視 |
 | B8 | 文字量・画像変化でレイアウトが崩れないか | 👁 | 目視確認 |
-| B9 | アニメーションの挙動は正しいか | check_B9＋👁 | 定義有無を自動確認・挙動は目視 |
+| B9 | アニメーションの挙動は正しいか | check_B9＋👁 | 定義有無のみ自動。挙動の正しさは👁目視。reduced_motion対応も記載 |
 | B10 | 各種ブラウザで表示崩れがないか（Chrome/Firefox/Safari/Edge） | AI＋👁 | ベンダープレフィックス確認。実機は目視 |
 | B11 | コンソール・ネットワークエラーが起きていないか | check_B11 | エラー内容を列挙 |
 
@@ -712,9 +958,9 @@ CSS URLがあれば上位1〜2件をWebFetchで取得して分析に使用して
 |----|------------|:----:|----------|
 | D1 | OGPが設定されているか（SNSシェア時のタイトル・画像） | check_D1＋AI | og:title・og:image・og:description の有無と内容 |
 | D2 | URL正規化の重複コンテンツ対策（301/canonical） | check_D2 | www リダイレクト状態・canonical タグの有無 |
-| D3 | sitemap.xmlが設置されているか | check_D3 | ステータスコードを記載 |
-| D4 | robots.txtが適切に設置されているか | check_D4 | |
-| D5 | no-indexが意図せず設定されていないか | check_D5 | robots meta の値を記載 |
+| D3 | sitemap.xmlが設置されているか | check_D3 | 200＋XML本文の妥当性。Content-Typeも記載 |
+| D4 | robots.txtが適切に設置されているか | check_D4 | 200＋Sitemap行有無・Disallow:/の有無 |
+| D5 | no-indexが意図せず設定されていないか | check_D5 | meta robots と X-Robots-Tag（トップのみ・下層は👁） |
 | D6 | 構造化マークアップ（JSON-LD等）が記述されているか | check_D6 | JSON-LDの件数 |
 
 #### E. セキュリティ
@@ -722,7 +968,7 @@ CSS URLがあれば上位1〜2件をWebFetchで取得して分析に使用して
 | No | チェック項目 | 判定 | 詳細・備考 |
 |----|------------|:----:|----------|
 | E1 | 常時HTTPS化・混在エラーがないか | check_E1 | HTTPS対応・HSTS有無 |
-| E2 | セキュリティヘッダーが設定されているか | check_E2 | X-Content-Type-Options・X-Frame-Options・CSPの有無 |
+| E2 | セキュリティヘッダーが設定されているか | check_E2 | 5ヘッダー（XCTO・XFO・CSP・Referrer-Policy・Permissions-Policy）のみ自動。未列挙は確認済みにしない |
 | E3 | ログイン画面が保護されているか（URL変更・試行制限・2FA） | 👁／➖ | WP専用 |
 | E4 | ログインにCAPTCHA等の画像認証が導入されているか | 👁／➖ | WP専用 |
 | E5 | 管理者ユーザー名・パスワードが強固か（admin禁止等） | 👁／➖ | WP専用 |
@@ -736,8 +982,8 @@ CSS URLがあれば上位1〜2件をWebFetchで取得して分析に使用して
 |----|------------|:----:|----------|
 | F1 | PageSpeedスコアが合格水準か | PageSpeed | スコアを記載 |
 | F2 | 画像・動画が最適化されているか（WebP・圧縮） | PageSpeed | WebP対応・圧縮状況 |
-| F3 | レスポンスタイムが3秒未満か | check_F3 | レスポンスタイムを記載 |
-| F4 | キャッシュ・Minifyが設定されているか | 👁／➖ | WP専用 |
+| F3 | TTFB（サーバー応答）が速いか | check_F3 | TTFB中央値を記載。ページ表示速度はF1(PageSpeed)で別評価 |
+| F4 | キャッシュ・Minifyが設定されているか | 👁 | CMS非依存（静的サイトにも適用。CDN・ビルド・サーバー設定で判断） |
 | F5 | データベースが最適化されているか | 👁／➖ | WP専用 |
 
 #### G. WordPress管理・設定
@@ -779,18 +1025,53 @@ CSS URLがあれば上位1〜2件をWebFetchで取得して分析に使用して
 レポートの末尾に以下を記載してください：
 
 ### 自動チェック結果サマリー
-- ✅ 合格：X件 / ❌ 不合格：X件 / ⚠️ 要確認：X件 / 👁 目視確認：X件 / ➖ 対象外：X件
+- ✅ 合格：X件 / 🔍 部分確認：X件 / ❌ 不合格：X件 / ⚠️ 要確認：X件 / 👁 目視確認：X件 / 🚫 未測定：X件 / ➖ 対象外：X件
+- **未測定（🚫）は合否率の分母に含めない**。合否率は「✅ ÷（✅＋❌）」で算出する。
+
+### 検査範囲（このレポートで実際に確認できた範囲）
+- 画像：check_C1 で確認 N件 / 全 {check_B2.total} 件
+- リンク：check_C2 で確認 {check_C2.checked} 件 / 全 {check_C2.total} 件
+- ビューポート：Playwright 成功 {check_B5.measured} / {check_B5.expected}
+- AI分析：本文先頭4000字・{対象ページ}（原則トップページのみ）
+- 混在コンテンツ：静的HTMLのみ（JS注入分は未検査）
+- **このレポートは「一次チェック結果」であり、🔍 部分確認・👁 目視・🚫 未測定 が残る間は品質保証の完了を意味しない。**
 
 ### スクリーンショット（Playwright使用時）
-- mobile（375px）: /tmp/qc_ss_mobile.png
-- tablet（768px）: /tmp/qc_ss_tablet.png
-- desktop（1280px）: /tmp/qc_ss_desktop.png
+- mobile（375px）: `$QC_RUN_DIR/qc_ss_mobile.png`
+- tablet（768px）: `$QC_RUN_DIR/qc_ss_tablet.png`
+- desktop（1280px）: `$QC_RUN_DIR/qc_ss_desktop.png`
+（`$QC_RUN_DIR` は Step 1.5 で作成した実行ごとの作業ディレクトリ。実際のパスに置き換えて記載する）
 
 ### 優先度の高い修正箇所
 ❌ と ⚠️ の項目を優先度順に箇条書きで列挙する
 
 ### 目視確認チェックリスト
 👁 の項目を番号付きチェックボックス形式で列挙する（WP・ブログ対象外のものは除く）
+
+### 実行証跡（マニフェスト）
+
+結果の再現・監査のため、以下を **`$QC_RUN_DIR/qc_manifest.json`** に保存し、レポートにパスを記載すること（証跡が無いと「どこまで・どの条件で検査したか」を後から復元できない）。判定と検査状態は別フィールドで持ち、`status`（pass/partial/manual/not_measured/fail/na）と `verdict`（該当すれば ok/ng/unknown）を分けて記録する。
+
+```bash
+cat > "$QC_RUN_DIR/qc_manifest.json" <<'EOF'
+{
+  "executed_at": "<YYYY-MM-DD HH:MM:SS>",
+  "arguments": "$ARGUMENTS",
+  "phase": "<build|server>",
+  "cms": "<wp|static|unknown>",
+  "blog": <true|false>,
+  "skip": ["..."],
+  "playwright_used": <true|false>,
+  "tool_versions": { "playwright": "1.60.0", "node": "<node -v>", "python": "<python3 -V>" },
+  "checked_urls": { "images_checked": "<N>/<total>", "links_checked": "<N>/<total>", "viewports": "<measured>/<expected>" },
+  "screenshots": ["<path>"],
+  "results": { "<項目ID>": { "status": "partial", "verdict": "unknown", "checked": 8, "total": 22 } }
+}
+EOF
+```
+
+- `tool_versions` は実測値（`node -v` / `python3 -V` / Playwright の package 版）で埋める。
+- スクショ等の残したい証跡は、`rm -rf "$QC_RUN_DIR"` の前に恒久的な出力先へコピーしてから消すこと。
 
 ---
 
@@ -811,12 +1092,12 @@ Google Sheets への記録が必要かどうかをユーザーに確認してく
 | `build` | 構築後（自動）セクション | A1・A2・A3・A4・A6・A9・B1・B2・B3・B4・D1・D6 |
 | `build_visual` | 構築後目視確認セクション | A5・A7・A8・A10・A11・A12・B8 |
 | `server` | サーバーアップ後（自動）セクション | B5・B6・B7・B9・B10・B11・C1・C2・C3・C4・C8・C9・C10・D2・D3・D4・D5・E1・E2・E3・F1・F2・F3・F4・G1・G2・H1・H2・I1・I2・I3 |
-| `server_visual` | サーバーアップ後目視確認セクション（完全手動16件） | C5・C6・C7・E4・E5・E6・E7・E8・F5・G3・G4・G5・G6・H3・J1・J2 |
+| `server_visual` | サーバーアップ後目視確認セクション（目視/手動 16件・G3/G4/J1 はローカル WP-CLI で自動取得可） | C5・C6・C7・E4・E5・E6・E7・E8・F5・G3・G4・G5・G6・H3・J1・J2 |
 
 #### `build` または `build_visual` チェック時（2ファイル生成）
 
 ```json
-// /tmp/qc_sheet_build.json
+// $QC_RUN_DIR/qc_sheet_build.json
 {
   "phase": "build",
   "url": "<TARGET_URL>",
@@ -831,15 +1112,15 @@ Google Sheets への記録が必要かどうかをユーザーに確認してく
 ```
 
 ```json
-// /tmp/qc_sheet_build_visual.json
+// $QC_RUN_DIR/qc_sheet_build_visual.json
 {
   "phase": "build_visual",
   "url": "<TARGET_URL>",
   "date": "<YYYY-MM-DD HH:MM>",
   "cms": "<wp または static>",
   "items": {
-    "A1": { "verdict": "👁", "note": "目視確認" },
-    "A5": { "verdict": "👁", "note": "目視確認" }
+    "A5": { "verdict": "👁", "note": "目視確認" },
+    "A7": { "verdict": "👁", "note": "目視確認" }
   }
 }
 ```
@@ -847,7 +1128,7 @@ Google Sheets への記録が必要かどうかをユーザーに確認してく
 #### `server` チェック時（2ファイル生成）
 
 ```json
-// /tmp/qc_sheet_server.json
+// $QC_RUN_DIR/qc_sheet_server.json
 {
   "phase": "server",
   "url": "<TARGET_URL>",
@@ -865,7 +1146,7 @@ Google Sheets への記録が必要かどうかをユーザーに確認してく
 ```
 
 ```json
-// /tmp/qc_sheet_server_visual.json
+// $QC_RUN_DIR/qc_sheet_server_visual.json
 {
   "phase": "server_visual",
   "url": "<TARGET_URL>",
@@ -878,7 +1159,7 @@ Google Sheets への記録が必要かどうかをユーザーに確認してく
 }
 ```
 
-各JSONをBashの `cat > /tmp/qc_sheet_xxxx.json << 'EOF'` で書き込んでください。
+各JSONをBashの `cat > $QC_RUN_DIR/qc_sheet_xxxx.json << 'EOF'` で書き込んでください。
 
 ### 9-2: シートへの書き込み
 
@@ -886,12 +1167,12 @@ Google Sheets への記録が必要かどうかをユーザーに確認してく
 
 ```bash
 # build チェック時
-python3 ~/.qc-tools/qc_sheets_writer.py /tmp/qc_sheet_build.json
-python3 ~/.qc-tools/qc_sheets_writer.py /tmp/qc_sheet_build_visual.json
+python3 ~/.qc-tools/qc_sheets_writer.py $QC_RUN_DIR/qc_sheet_build.json
+python3 ~/.qc-tools/qc_sheets_writer.py $QC_RUN_DIR/qc_sheet_build_visual.json
 
 # server チェック時
-python3 ~/.qc-tools/qc_sheets_writer.py /tmp/qc_sheet_server.json
-python3 ~/.qc-tools/qc_sheets_writer.py /tmp/qc_sheet_server_visual.json
+python3 ~/.qc-tools/qc_sheets_writer.py $QC_RUN_DIR/qc_sheet_server.json
+python3 ~/.qc-tools/qc_sheets_writer.py $QC_RUN_DIR/qc_sheet_server_visual.json
 ```
 
 各実行結果を確認し、成功・失敗をユーザーに報告してください。

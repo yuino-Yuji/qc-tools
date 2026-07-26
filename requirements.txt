@@ -1,0 +1,8 @@
+# qc-tools の Google Sheets 連携（qc_sheets_writer.py）に必要な Python 依存。
+# 品質チェック本体（quality-check.md / qc_html.py）は標準ライブラリのみで動くため、
+# これらは「シートに記録」する場合にのみ必要。
+# メジャーは固定し、パッチ更新のみ許容する（再現性のため）。
+gspread>=6.2,<7
+google-api-python-client>=2.190,<3
+google-auth>=2.49,<3
+google-auth-oauthlib>=1.3,<2
