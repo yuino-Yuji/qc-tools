@@ -173,6 +173,7 @@ async function main() {
   const browser = await chromium.launch({ headless: true });
   const results = { url, viewports: {} };
   const allConsoleErrors = [], allNetworkErrors = [];
+  const navFallback = [];   // networkidle が成立せず load で計測したビューポート名
 
   for (const vp of VIEWPORTS) {
     const page = await browser.newContext().then(c => c.newPage());
@@ -182,8 +183,21 @@ async function main() {
     page.on('requestfailed', r => ne.push({ url: r.url().slice(0, 200), error: r.failure()?.errorText }));
 
     try {
-      await page.goto(url, { waitUntil: 'networkidle', timeout: 30000 });
-      await page.waitForTimeout(800);
+      // networkidle は「常時接続を持つサイト」では永久に成立しない。
+      // Cloudflare Turnstile / チャットウィジェット / WebSocket / 計測ビーコン等が
+      // 該当し、その場合 goto がタイムアウトして全ビューポートが未測定になる
+      // （＝サイトを一切測れない）。まず networkidle を短めに試し、
+      // 成立しなければ load で続行して測定を成立させる。
+      let navMode = 'networkidle';
+      try {
+        await page.goto(url, { waitUntil: 'networkidle', timeout: 15000 });
+      } catch (navErr) {
+        await page.goto(url, { waitUntil: 'load', timeout: 30000 });
+        navMode = 'load-fallback';
+        navFallback.push(vp.name);
+      }
+      // networkidle を諦めた場合は描画・遅延読込の落ち着きを待つ時間を長めに取る
+      await page.waitForTimeout(navMode === 'networkidle' ? 800 : 1500);
 
       const horizontalScroll = await page.evaluate(() =>
         document.documentElement.scrollWidth > document.documentElement.clientWidth + 2
@@ -214,31 +228,78 @@ async function main() {
         return { defined, reducedMotionHandled };
       });
 
+      // スクリーンショットは B7 の実操作より前に撮る。後に撮ると mobile が
+      // 「ハンバーガーを押した後」の状態（×アイコン・メニュー展開中）になり、
+      // 目視用の証跡として初期表示を確認できない。
+      const ssPath = `${outDir}/qc_ss_${vp.name}.png`;
+      await page.screenshot({ path: ssPath, fullPage: false });
+
       // B7: ハンバーガーメニューを実際に操作して「開くか」まで確認（mobile のみ）
       let b7 = { toggle_found: false, opens: null };
       if (vp.name === 'mobile') {
-        b7 = await page.evaluate(async () => {
+        b7 = await page.evaluate(async (vw) => {
           const sels = ['[class*="hamburger"]', '[class*="burger"]', '[class*="menu-toggle"]',
             '[class*="nav-toggle"]', '[aria-label*="メニュー"]', '[aria-label*="menu"]',
             'button[class*="nav"]', '[class*="drawer-toggle"]', '[class*="toggle"]'];
           let toggle = null;
           for (const s of sels) { const el = document.querySelector(s); if (el) { toggle = el; break; } }
           if (!toggle) return { toggle_found: false, opens: null };
-          const navs = Array.from(document.querySelectorAll('nav, [class*="drawer"], [class*="menu"], [id*="menu"]'));
-          const visCount = () => navs.reduce((a, n) => {
+          // 属性セレクタは既定で大文字小文字を区別するため、`headerNav`・`spNavi`・
+          // `gNav` のような命名を [class*="nav"] では拾えず、nav 候補が空集合になって
+          // 開閉を検出できない（実際に headerNav を取り落とした）。i フラグで無視する。
+          // トグル自身とその祖先（header 等）は除く。祖先を含めると開閉に関係なく
+          // 常に画面内に居るため、面積・件数の差分が出ずに判定が鈍る。
+          const navs = Array.from(document.querySelectorAll(
+            'nav, [class*="nav" i], [class*="menu" i], [class*="drawer" i], [id*="nav" i], [id*="menu" i]'
+          )).filter(el => el !== toggle && !el.contains(toggle));
+          // 「表示中の nav 数」ではなく「ビューポート内に入っている nav 数」で測る。
+          // off-canvas（left/translate で画面外に置き、開くと画面内へ寄せる）方式の
+          // メニューは display/visibility/opacity が常に可視のままなので、
+          // 可視数の増減では開閉を検出できず「開かない」と誤判定する。
+          const inViewCount = () => navs.reduce((a, n) => {
             const s = getComputedStyle(n);
-            return a + (n.getBoundingClientRect().height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0' ? 1 : 0);
+            const r = n.getBoundingClientRect();
+            const painted = s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+            const inView = r.width > 0 && r.height > 0 && r.right > 0 && r.left < vw;
+            return a + (painted && inView ? 1 : 0);
           }, 0);
-          const before = visCount();
+          // 面積ベースでも見る（nav 自体は常に1つで、位置だけ動くサイト向け）
+          const inViewArea = () => navs.reduce((a, n) => {
+            const r = n.getBoundingClientRect();
+            const w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+            return a + w * Math.max(0, r.height);
+          }, 0);
+          const beforeCount = inViewCount(), beforeArea = inViewArea();
+          const beforeCls = toggle.className || '';
           try { toggle.click(); } catch (e) {}
-          await new Promise(r => setTimeout(r, 400));
-          const expanded = toggle.getAttribute('aria-expanded');
-          return { toggle_found: true, opens: visCount() > before || expanded === 'true' };
-        });
+          // 固定待機にしないこと。スライドイン型のメニューは transition が長く、
+          // 実測で「画面内に入るまで約0.9秒・静止まで約2秒」かかる例がある。
+          // 600ms 等で打ち切ると、正常に開くメニューを「開かない」と誤判定する。
+          // 変化を検知したら即抜ける（速いサイトを待たされない）。
+          let afterCount = beforeCount, afterArea = beforeArea, expanded = null, waited = 0;
+          for (let i = 0; i < 20; i++) {                 // 最大 20×150ms = 3秒
+            await new Promise(r => setTimeout(r, 150));
+            waited += 150;
+            afterCount = inViewCount(); afterArea = inViewArea();
+            expanded = toggle.getAttribute('aria-expanded');
+            if (afterCount > beforeCount || afterArea > beforeArea * 1.2 || expanded === 'true') break;
+          }
+          const classChanged = (toggle.className || '') !== beforeCls;
+          const opens = afterCount > beforeCount
+            || afterArea > beforeArea * 1.2
+            || expanded === 'true'
+            || classChanged;                             // .active 等の状態クラス付与
+          return {
+            toggle_found: true, opens,
+            // class 変化だけで opens=true になった場合は「トグルは反応したが、
+            // メニューが画面内に現れたことは確認できていない」ため目視対象にする。
+            weak_evidence_only: opens && !(afterCount > beforeCount || afterArea > beforeArea * 1.2 || expanded === 'true'),
+            evidence: { beforeCount, afterCount, beforeArea: Math.round(beforeArea), afterArea: Math.round(afterArea),
+                        aria_expanded: expanded, class_changed: classChanged, waited_ms: waited },
+            tap_size: (r => ({ w: Math.round(r.width), h: Math.round(r.height) }))(toggle.getBoundingClientRect())
+          };
+        }, vp.width);
       }
-
-      const ssPath = `${outDir}/qc_ss_${vp.name}.png`;
-      await page.screenshot({ path: ssPath, fullPage: false });
 
       results.viewports[vp.name] = {
         horizontal_scroll: horizontalScroll,
@@ -274,12 +335,25 @@ async function main() {
   // B7 は「開く」まで自動確認できたら ok、トグル未検出/操作不能は判定不能（👁）。
   const m = results.viewports['mobile'];
   const b7 = m && !m.error ? m.hamburger : null;
-  results.check_B7 = { toggle_found: b7 ? b7.toggle_found : null, opens: b7 ? b7.opens : null, ok: b7 && b7.toggle_found ? b7.opens : null, note: b7 && b7.toggle_found ? '' : 'トグル未検出のため目視確認' };
+  // B7 は開閉に加えてタップ領域も報告する（44×44px 未満は推奨違反として備考へ）。
+  results.check_B7 = { toggle_found: b7 ? b7.toggle_found : null, opens: b7 ? b7.opens : null, ok: b7 && b7.toggle_found ? b7.opens : null, evidence: b7 ? b7.evidence : null, tap_size: b7 ? b7.tap_size : null, weak_evidence_only: b7 ? !!b7.weak_evidence_only : null,
+    note: b7 && b7.toggle_found ? (b7.weak_evidence_only ? '状態クラスの変化のみ検出。メニュー出現は目視で確認' : '') : 'トグル未検出のため目視確認' };
   // B9 は「アニメーション定義の有無」のみ自動判定。挙動の正しさは目視。
   results.check_B9 = { animations_defined: ok_vps.some(v => v.has_animations), reduced_motion_handled: ok_vps.some(v => v.reduced_motion_handled), measured: ok_vps.length, expected: VIEWPORTS.length, note: '定義有無のみ自動。挙動の正しさは目視（👁）' };
   results.check_B11_console = { ok: all_ok && allConsoleErrors.length === 0, measured: ok_vps.length, expected: VIEWPORTS.length, errors: [...new Set(allConsoleErrors)].slice(0, 10) };
   results.check_B11_network = { ok: all_ok && allNetworkErrors.length === 0, measured: ok_vps.length, expected: VIEWPORTS.length, errors: [...new Map(allNetworkErrors.map(e=>[e.url,e])).values()].slice(0, 10) };
   results.screenshots = VIEWPORTS.filter(vp => !results.viewports[vp.name]?.error).map(vp => ({ viewport: vp.name, path: results.viewports[vp.name]?.screenshot }));
+  // networkidle を諦めたビューポートはレポートの備考に必ず書く（計測条件の明示）。
+  results.nav_fallback = navFallback;
+  // Cloudflare Turnstile / 計測ビーコンの ERR_ABORTED は「サイトの不具合」ではないため
+  // B11 の判定から除外し、参考情報として別に残す（除外しないと毎回 ❌ になる）。
+  const NOISE_HOSTS = ['challenges.cloudflare.com', 'google-analytics.com', 'googletagmanager.com', 'doubleclick.net', 'facebook.net'];
+  const isNoise = e => (e.error === 'net::ERR_ABORTED') && NOISE_HOSTS.some(h => (e.url || '').includes(h));
+  const realNet = allNetworkErrors.filter(e => !isNoise(e));
+  results.check_B11_network = { ok: all_ok && realNet.length === 0, measured: ok_vps.length, expected: VIEWPORTS.length,
+    errors: [...new Map(realNet.map(e=>[e.url,e])).values()].slice(0, 10),
+    ignored_noise: [...new Map(allNetworkErrors.filter(isNoise).map(e=>[e.url,e])).values()].slice(0, 5),
+    note: '計測/ボット対策ビーコンの ERR_ABORTED は除外（ignored_noise に記録）' };
 
   console.log(JSON.stringify(results, null, 2));
 }
@@ -298,7 +372,7 @@ main().catch(e => { console.log(JSON.stringify({ error: e.message })); process.e
 import sys, json, ssl, time, re
 from urllib.request import urlopen, Request, build_opener, HTTPRedirectHandler, HTTPSHandler, HTTPHandler
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit, quote
 from html.parser import HTMLParser
 
 TARGET = sys.argv[1] if len(sys.argv) > 1 else ''
@@ -322,10 +396,29 @@ def _classify_err(e):
         return f'SSL_ERROR:{reason}'
     return str(reason)
 
+def _encode_url(url):
+    # 非ASCII（日本語ファイル名等）を含む URL は percent-encode しないと
+    # urlopen が UnicodeEncodeError で落ち、「到達不能＝リンク切れ/画像切れ」に
+    # 誤判定される。日本語ファイル名は WP 案件で日常的なので必ず通す。
+    # 既に %xx で encode 済みの部分を二重エンコードしないよう safe に % を含める。
+    try:
+        p = urlsplit(url)
+        host = p.netloc
+        try:
+            host = p.netloc.encode('idna').decode('ascii')   # 国際化ドメインも punycode 化
+        except Exception:
+            pass
+        return urlunsplit((p.scheme, host,
+                           quote(p.path, safe="/%:@&=+$,~*()'!"),
+                           quote(p.query, safe="/%:@&=+$,?~*()'!"),
+                           quote(p.fragment, safe="/%:@&=+$,?~*()'!")))
+    except Exception:
+        return url
+
 def fetch(url, method='GET', timeout=10, verify=True):
     context = ctx if verify else ctx_insecure
     try:
-        req = Request(url, headers=HEADERS, method=method)
+        req = Request(_encode_url(url), headers=HEADERS, method=method)
         resp = urlopen(req, context=context, timeout=timeout)
         return resp, None
     except HTTPError as e:
@@ -344,7 +437,7 @@ def fetch_no_redirect(url, method='HEAD', timeout=8, verify=True):
     context = ctx if verify else ctx_insecure
     try:
         opener = build_opener(_NoRedirect, HTTPSHandler(context=context), HTTPHandler)
-        req = Request(url, headers=HEADERS, method=method)
+        req = Request(_encode_url(url), headers=HEADERS, method=method)
         resp = opener.open(req, timeout=timeout)
         return resp, None
     except HTTPError as e:
@@ -484,16 +577,19 @@ for u in img_urls:
     full=urljoin(TARGET,u)
     if not full.startswith('http') or full in _seen: continue
     _seen.add(full); _imgs.append(full)
-broken_imgs=[]
+broken_imgs=[]; protected_imgs=[]
 for full in _imgs[:C1_CAP]:
     code,e,ctype=check_resource(full)
-    if e or code>=400:
+    if code in (401,403):
+        # C2 と同じ理由で、認証・アクセス制限は「画像切れ」と分けて記録する。
+        protected_imgs.append({'url':full,'status':code})
+    elif e or code>=400:
         broken_imgs.append({'url':full,'status':code,'error':(e or '')[:60]})
     elif ctype and 'image' not in ctype.lower() and 'svg' not in ctype.lower() and 'octet-stream' not in ctype.lower():
         broken_imgs.append({'url':full,'status':code,'note':f'非画像Content-Type:{ctype}'})
 c1_checked=min(len(_imgs),C1_CAP)
 # checked < total は部分確認。レポートでは 🔍 とし checked/total を明記する。
-R['check_C1']={'ok':len(broken_imgs)==0,'broken':broken_imgs[:20],'checked':c1_checked,'total':len(_imgs),'capped':len(_imgs)>C1_CAP,'partial':c1_checked<len(_imgs),'note':'srcset・CSS背景も対象。JS遅延読込分は静的検査対象外'}
+R['check_C1']={'ok':len(broken_imgs)==0,'broken':broken_imgs[:20],'protected':protected_imgs[:20],'checked':c1_checked,'total':len(_imgs),'capped':len(_imgs)>C1_CAP,'partial':c1_checked<len(_imgs),'note':'srcset・CSS背景も対象。JS遅延読込分は静的検査対象外。401/403 は protected に分離'}
 
 # [C2] リンク切れ（内部リンクは全件、外部は上限付き。重複排除・HEAD失敗時GETフォールバック）
 INT_CAP=60; EXT_CAP=30
@@ -507,13 +603,18 @@ for href in parser.links:
     _seenl.add(full)
     (internal if urlparse(full).netloc==parsed.netloc else external).append(full)
 to_check=internal[:INT_CAP]+external[:EXT_CAP]
-broken_links=[]
+broken_links=[]; protected_links=[]
 for full in to_check:
     code,e,_=check_resource(full)
     scope='internal' if urlparse(full).netloc==parsed.netloc else 'external'
     if e: broken_links.append({'url':full,'scope':scope,'error':str(e)[:60]})
+    # 401/403 は「リンク切れ」ではなく「認証・アクセス制限で到達確認ができない」。
+    # BASIC 認証を掛けたテスト環境や実績置き場が該当し、切れていると混ぜると
+    # 意図的な保護を不具合として報告してしまう（逆に、公開されるべきページが
+    # 保護されたままの取り違えは見逃せないので protected として必ず残す）。
+    elif code in (401,403): protected_links.append({'url':full,'scope':scope,'status':code})
     elif code>=400: broken_links.append({'url':full,'scope':scope,'status':code})
-R['check_C2']={'ok':len(broken_links)==0,'broken':broken_links[:20],'checked':len(to_check),'unique_total':len(_seenl),'internal':len(internal),'external':len(external),'capped':len(internal)>INT_CAP or len(external)>EXT_CAP}
+R['check_C2']={'ok':len(broken_links)==0,'broken':broken_links[:20],'protected':protected_links[:20],'has_protected':len(protected_links)>0,'checked':len(to_check),'unique_total':len(_seenl),'internal':len(internal),'external':len(external),'capped':len(internal)>INT_CAP or len(external)>EXT_CAP,'note':'401/403 は broken ではなく protected に分離（意図の確認が必要）'}
 
 # [C4/C5] フォーム構造
 form_issues=[]
@@ -653,34 +754,67 @@ https://validator.w3.org/nu/?doc={TARGET_URL}&out=json
 
 ## Step 6: PageSpeed Insights（F1・F2）
 
-まず APIキーを読み込んでください：
+**APIキーを画面（＝会話ログ）に出さないこと。** キーを読み出して WebFetch の URL に埋めると、キーが transcript に平文で残る。以下のスクリプトを `$QC_RUN_DIR/qc_pagespeed.py` に書き込み、`python3 "$QC_RUN_DIR/qc_pagespeed.py" "{TARGET_URL}"` で実行する（キーはプロセス内でのみ使い、出力は指標だけ）。
 
-```bash
-python3 -c "
-import json, os
-p = os.path.expanduser('~/.qc-tools/config.json')
+```python
+#!/usr/bin/env python3
+import json, os, ssl, sys, urllib.parse, urllib.request
+
+TARGET = sys.argv[1] if len(sys.argv) > 1 else ''
+STRATEGY = sys.argv[2] if len(sys.argv) > 2 else 'mobile'
 try:
-    k = json.load(open(p)).get('pagespeed_api_key','')
-    print(k if k else 'NO_KEY')
-except: print('NO_KEY')
-"
+    key = json.load(open(os.path.expanduser('~/.qc-tools/config.json'))).get('pagespeed_api_key', '')
+except Exception:
+    key = ''
+q = {'url': TARGET, 'strategy': STRATEGY}
+if key: q['key'] = key          # キーは URL 生成にのみ使用し、絶対に print しない
+url = 'https://www.googleapis.com/pagespeedonline/v5/runPagespeed?' + urllib.parse.urlencode(q)
+try:
+    raw = urllib.request.urlopen(url, context=ssl.create_default_context(), timeout=120).read()
+except Exception as e:
+    # 429/タイムアウト/キー未設定は「未測定」。合否には数えない（レポートでは 🚫）。
+    print(json.dumps({'measured': False, 'reason': type(e).__name__, 'http_code': getattr(e, 'code', None),
+                      'key_configured': bool(key)}, ensure_ascii=False)); raise SystemExit(0)
+
+lr = json.loads(raw).get('lighthouseResult', {})
+a = lr.get('audits', {})
+def au(*keys):
+    # Lighthouse は audit 名を改名・削除する（例: uses-webp-images / uses-optimized-images は
+    # v13 で廃止され *-insight 系へ統合）。旧名を1つ決め打ちすると、本来測れる F2 が
+    # 「未測定」に化ける。候補を順に探し、実在したものを使う。
+    for k in keys:
+        if k in a:
+            return {'audit': k, 'score': a[k].get('score'), 'display': a[k].get('displayValue')}
+    return {'audit': None, 'score': None, 'display': None, 'note': f'該当auditなし({"/".join(keys)})'}
+
+out = {
+    'measured': True,
+    'lighthouse_version': lr.get('lighthouseVersion'),
+    'strategy': STRATEGY,
+    'performance_score': lr.get('categories', {}).get('performance', {}).get('score'),
+    # F1 の内訳
+    'lcp': au('largest-contentful-paint'), 'fcp': au('first-contentful-paint'),
+    'tbt': au('total-blocking-time'), 'cls': au('cumulative-layout-shift'),
+    'speed_index': au('speed-index'),
+    # F2（画像最適化）: 新名 → 旧名の順で探す
+    'image_delivery': au('image-delivery-insight', 'modern-image-formats', 'uses-webp-images'),
+    'image_encode': au('efficiently-encode-images', 'uses-optimized-images'),
+    'responsive_images': au('uses-responsive-images', 'unsized-images'),
+    # F4（キャッシュ・Minify）の裏付けにも使う
+    'cache': au('cache-insight', 'uses-long-cache-ttl'),
+    'render_blocking': au('render-blocking-insight', 'render-blocking-resources'),
+    'unminified_css': au('unminified-css'), 'unminified_js': au('unminified-javascript'),
+    'text_compression': au('uses-text-compression'),
+}
+print(json.dumps(out, ensure_ascii=False, indent=2))
 ```
 
-- キーが取得できた場合（`NO_KEY` 以外）: 以下の URL を使用
+出力の使い方：
 
-```
-https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url={TARGET_URL}&strategy=mobile&key={API_KEY}
-```
-
-- `NO_KEY` の場合: `&key=...` なしの URL を使用
-
-上記 URL に WebFetch でアクセスし、以下を取得してください：
-
-- `lighthouseResult.categories.performance.score` → パフォーマンススコア（0〜1、0.9以上で✅）
-- `lighthouseResult.audits["uses-webp-images"].score` と `displayValue` → 次世代フォーマット
-- `lighthouseResult.audits["uses-optimized-images"].score` と `displayValue` → 画像最適化
-- `lighthouseResult.audits["largest-contentful-paint"].displayValue` → LCP
-- `lighthouseResult.audits["total-blocking-time"].displayValue` → TBT
+- `performance_score` → F1（0.9以上で✅）
+- `image_delivery` / `image_encode` / `responsive_images` → F2（`audit` フィールドに実際に使われた audit 名が入るので、備考にそれを書く）
+- `cache` / `render_blocking` / `unminified_css` / `unminified_js` / `text_compression` → F4 の裏付け
+- `measured: false` の場合は F1・F2 を `🚫 未測定` とし、`reason` と `key_configured` を備考に書く
 - **測定できなかった場合（`NO_KEY`・429・タイムアウト・API エラー等）**：F1・F2 は `⚠️ 要確認` にせず **`🚫 未測定`** とする（「問題の可能性あり」ではなく「測っていない」だから）。合否件数には数えない。429/未設定なら `~/.qc-tools/config.json` に `pagespeed_api_key` を設定して再測定できる旨を備考に書く。
 
 ---

@@ -250,7 +250,10 @@ const PRESETS = {
     label: 'LP',
     cms: 'wp',
     blog: false,
-    skip: ['I1', 'I2', 'I3']
+    // LP は1ページ完結が前提なので、複数ページ構成を前提とする項目も外す
+    // （A10 必須ページ / A11 ナビゲーション構造 / C7 全ページ表示 / C8 404ページ）。
+    // corporate と同一定義だとプリセットを分けている意味がないため区別する。
+    skip: ['I1', 'I2', 'I3', 'A10', 'A11', 'C7', 'C8']
   },
   'corporate': {
     label: 'コーポレート（WP）',
@@ -325,7 +328,12 @@ function applyPreset(name) {
   }));
   onCmsChange();
   onBlogChange();
-  onItemChange();
+  // ここで onItemChange() を呼んではいけない。onItemChange は「ユーザーが個別に
+  // チェックを触った」ときの処理で activePreset を null に戻すため、プリセット選択の
+  // 直後に呼ぶと (1) 保存される preset が常に custom になり、どのプリセットで検査したか
+  // 記録が残らない (2) プリセットボタンの選択ハイライトも即座に消える。
+  // 必要なのは件数の再計算だけなので updateCounts() を直接呼ぶ。
+  updateCounts();
 }
 
 function onCmsChange() {
