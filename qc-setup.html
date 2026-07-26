@@ -34,6 +34,7 @@
   .category { margin-block-start: 12px; }
   .category-header { display: flex; align-items: center; gap: 8px; padding: 10px 16px; background: #f0f3f8; border-radius: 8px; cursor: pointer; user-select: none; }
   .category-header:hover { background: #e6ebf5; }
+  .category-checkbox { accent-color: #4a7cf6; width: 16px; height: 16px; cursor: pointer; flex-shrink: 0; }
   .category-label { font-weight: 700; font-size: 13px; flex: 1; }
   .category-count { font-size: 12px; color: #888; }
   .category-toggle { font-size: 12px; color: #888; transition: transform .2s; }
@@ -285,6 +286,9 @@ function renderItems() {
     section.className = 'category';
     section.innerHTML = `
       <div class="category-header" onclick="toggleCategory('${cat.id}')">
+        <input type="checkbox" class="category-checkbox" id="cat-chk-${cat.id}" checked
+               onclick="event.stopPropagation()" onchange="onCategoryToggle('${cat.id}', this.checked)"
+               title="このカテゴリをまとめてON/OFF">
         <span class="category-label">${cat.label}</span>
         <span class="category-count" id="count-${cat.id}"></span>
         <span class="category-toggle open" id="toggle-${cat.id}">▼</span>
@@ -312,6 +316,33 @@ function toggleCategory(id) {
   const isOpen = list.style.display !== 'none';
   list.style.display = isOpen ? 'none' : '';
   toggle.classList.toggle('open', !isOpen);
+}
+
+// カテゴリ見出しのチェックボックスで、そのカテゴリの項目をまとめて ON/OFF する。
+function onCategoryToggle(catId, checked) {
+  const cat = CATEGORIES.find(c => c.id === catId);
+  if (!cat) return;
+  cat.items.forEach(item => {
+    const chk = document.getElementById(`chk-${item.id}`);
+    if (chk) chk.checked = checked;
+  });
+  // 個別トグルと同じ扱い（プリセットから外れたことを反映し、件数を再計算）
+  onItemChange();
+}
+
+// 個別チェックの状態からカテゴリのチェックボックスを同期する。
+// 一部だけ ON のときは indeterminate（横棒）にして「全部ではない」ことを示す。
+// これをやらないと、3項目だけ外したカテゴリが「全部ON」に見えて誤解を招く。
+function syncCategoryCheckboxes() {
+  CATEGORIES.forEach(cat => {
+    const box = document.getElementById(`cat-chk-${cat.id}`);
+    if (!box) return;
+    const chks = cat.items.map(item => document.getElementById(`chk-${item.id}`)).filter(Boolean);
+    if (!chks.length) return;
+    const on = chks.filter(c => c.checked).length;
+    box.checked = on === chks.length;
+    box.indeterminate = on > 0 && on < chks.length;
+  });
 }
 
 function applyPreset(name) {
@@ -377,6 +408,9 @@ function updateCounts() {
   });
   const sc = document.getElementById('skip-count');
   if (sc) sc.textContent = totalSkip > 0 ? `${totalSkip}件スキップ` : '全項目チェック';
+  // プリセット適用・既存設定の復元・個別トグルはいずれも updateCounts を通るため、
+  // ここで同期すれば呼び出し漏れが起きない。
+  syncCategoryCheckboxes();
 }
 
 function getSkipList() {
