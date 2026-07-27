@@ -104,7 +104,7 @@
       </div>
       <div>
         <div style="font-size:12px;color:#888;margin-block-end:6px;">ブログ機能</div>
-        <label class="checkbox-label"><input type="checkbox" id="has-blog" onchange="onBlogChange()"> ブログ機能あり（I1〜I3 を有効化）</label>
+        <label class="checkbox-label"><input type="checkbox" id="has-blog" onchange="onBlogChange(true)"> ブログ機能あり（I1〜I3 を有効化）</label>
       </div>
     </div>
     <div style="margin-block-start:14px;">
@@ -373,14 +373,35 @@ function onCmsChange() {
   updateCounts();
 }
 
-function onBlogChange() {
+const BLOG_ITEMS = ['I1', 'I2', 'I3'];
+let blogItemsMemo = null;   // ブログを OFF にする直前の I1〜I3 の選択状態
+
+// userInitiated: 画面のチェックボックスをユーザーが操作した場合のみ true。
+// applyPreset / restoreConfig からの呼び出し（プログラム側で全体を設定し終えた後の
+// 表示更新）では false にする。true 扱いにすると、プリセットや保存済み設定が
+// 意図的に外している I1〜I3 を「復元」で上書きしてしまう。
+function onBlogChange(userInitiated) {
   const hasBlog = document.getElementById('has-blog').checked;
   document.querySelectorAll('.blog-only').forEach(el => el.classList.toggle('blog-off', !hasBlog));
   if (!hasBlog) {
-    ['I1', 'I2', 'I3'].forEach(id => {
+    // OFF 時は直前の状態を控えてから外す（ON に戻したときに復元するため）。
+    // プログラム側からの OFF は控えを残さない（プリセット由来の「全部OFF」を
+    // 復元候補にすると、ブログを ON にしても外れたままになる＝元の不具合の再現）。
+    blogItemsMemo = userInitiated ? {} : null;
+    BLOG_ITEMS.forEach(id => {
       const chk = document.getElementById(`chk-${id}`);
-      if (chk) chk.checked = false;
+      if (!chk) return;
+      if (blogItemsMemo) blogItemsMemo[id] = chk.checked;
+      chk.checked = false;
     });
+  } else if (userInitiated) {
+    // ON に戻したら復元する。控えが無ければ既定で全て ON。
+    // これが無いと画面は「ブログあり」なのに skip 配列に I1〜I3 が残り続ける。
+    BLOG_ITEMS.forEach(id => {
+      const chk = document.getElementById(`chk-${id}`);
+      if (chk) chk.checked = blogItemsMemo ? !!blogItemsMemo[id] : true;
+    });
+    blogItemsMemo = null;
   }
   updateCounts();
 }
